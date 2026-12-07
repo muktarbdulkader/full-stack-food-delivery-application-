@@ -19,10 +19,42 @@ import StaffLogin from './pages/staff/StaffLogin';
 import StaffRegister from './pages/staff/StaffRegister';
 import RestaurantRegister from './pages/staff/RestaurantRegister';
 import AcceptInvitation from './pages/staff/AcceptInvitation';
+import { canAccessPortal, getDefaultPortalForRole } from './utils/rbac';
 
 const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
   const { isAuthenticated } = useSelector((state: RootState) => state.auth);
   return isAuthenticated ? <>{children}</> : <Navigate to="/login" />;
+};
+
+const StaffRouteGuard = ({
+  children,
+  portalPath,
+}: {
+  children: React.ReactNode;
+  portalPath: string;
+}) => {
+  const { staffUser, isStaffAuthenticated } = useSelector((state: RootState) => state.staffAuth);
+  const { admin, isAdminAuthenticated } = useSelector((state: RootState) => state.auth);
+
+  const activeUser = staffUser || admin;
+  const hasToken =
+    isStaffAuthenticated ||
+    isAdminAuthenticated ||
+    Boolean(localStorage.getItem('staffToken') || localStorage.getItem('adminToken'));
+
+  if (!hasToken || !activeUser) {
+    return <Navigate to={portalPath === '/admin' ? '/admin-login' : '/staff/login'} replace />;
+  }
+
+  const userRoles = Array.from(
+    new Set([activeUser.role, ...((activeUser as { roles?: string[] }).roles || [])].filter(Boolean))
+  );
+
+  if (!canAccessPortal(userRoles, portalPath)) {
+    return <Navigate to={getDefaultPortalForRole(activeUser.role)} replace />;
+  }
+
+  return <>{children}</>;
 };
 
 // Home page - shows Landing for guests, Menu for authenticated users
@@ -95,10 +127,24 @@ function App() {
           <Route path="/dine/:qrToken" element={<DineInMenu />} />
 
           {/* Kitchen Display System */}
-          <Route path="/kds" element={<KDS />} />
+          <Route
+            path="/kds"
+            element={
+              <StaffRouteGuard portalPath="/kds">
+                <KDS />
+              </StaffRouteGuard>
+            }
+          />
 
           {/* Point of Sale */}
-          <Route path="/pos" element={<POS />} />
+          <Route
+            path="/pos"
+            element={
+              <StaffRouteGuard portalPath="/pos">
+                <POS />
+              </StaffRouteGuard>
+            }
+          />
 
           {/* ERP Core Modules */}
           <Route path="/inventory" element={<Navigate to="/admin?tab=inventory" replace />} />
@@ -120,15 +166,64 @@ function App() {
           <Route path="/admin/staff/activity" element={<Navigate to="/admin?tab=staff" replace />} />
 
           {/* Dedicated Staff Workstations */}
-          <Route path="/waiter" element={<WaiterStation />} />
-          <Route path="/waiter-station" element={<WaiterStation />} />
-          <Route path="/cashier" element={<CashierStation />} />
-          <Route path="/cashier-station" element={<CashierStation />} />
-          <Route path="/delivery" element={<DeliveryStation />} />
-          <Route path="/delivery-station" element={<DeliveryStation />} />
+          <Route
+            path="/waiter"
+            element={
+              <StaffRouteGuard portalPath="/waiter">
+                <WaiterStation />
+              </StaffRouteGuard>
+            }
+          />
+          <Route
+            path="/waiter-station"
+            element={
+              <StaffRouteGuard portalPath="/waiter">
+                <WaiterStation />
+              </StaffRouteGuard>
+            }
+          />
+          <Route
+            path="/cashier"
+            element={
+              <StaffRouteGuard portalPath="/cashier">
+                <CashierStation />
+              </StaffRouteGuard>
+            }
+          />
+          <Route
+            path="/cashier-station"
+            element={
+              <StaffRouteGuard portalPath="/cashier">
+                <CashierStation />
+              </StaffRouteGuard>
+            }
+          />
+          <Route
+            path="/delivery"
+            element={
+              <StaffRouteGuard portalPath="/delivery">
+                <DeliveryStation />
+              </StaffRouteGuard>
+            }
+          />
+          <Route
+            path="/delivery-station"
+            element={
+              <StaffRouteGuard portalPath="/delivery">
+                <DeliveryStation />
+              </StaffRouteGuard>
+            }
+          />
 
           {/* Admin Management System */}
-          <Route path="/admin" element={<Admin />} />
+          <Route
+            path="/admin"
+            element={
+              <StaffRouteGuard portalPath="/admin">
+                <Admin />
+              </StaffRouteGuard>
+            }
+          />
           <Route path="/admin-login" element={<AdminLogin />} />
         </Routes>
       </Layout>

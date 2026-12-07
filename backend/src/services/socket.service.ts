@@ -123,6 +123,8 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
     socket.on('join_branch', async (branchId: string) => {
       if (await canAccessBranch(socket, branchId)) {
         socket.join(`branch_${branchId}`);
+      } else {
+        socket.emit('socket_error', { message: 'Access denied to branch room' });
       }
     });
 
@@ -130,6 +132,8 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
       const allowed = ['chef', 'kitchen_staff', 'branch_manager', 'restaurant_admin', 'business_owner', 'admin'];
       if (await canAccessBranch(socket, branchId, allowed)) {
         socket.join(`kitchen_${branchId}`);
+      } else {
+        socket.emit('socket_error', { message: 'Access denied to kitchen room' });
       }
     });
 
@@ -137,6 +141,8 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
       const allowed = ['waiter', 'cashier', 'branch_manager', 'restaurant_admin', 'business_owner', 'admin'];
       if (await canAccessBranch(socket, branchId, allowed)) {
         socket.join(`waiters_${branchId}`);
+      } else {
+        socket.emit('socket_error', { message: 'Access denied to waiters room' });
       }
     });
 
@@ -144,6 +150,8 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
       const allowed = ['cashier', 'branch_manager', 'restaurant_admin', 'business_owner', 'admin'];
       if (await canAccessBranch(socket, branchId, allowed)) {
         socket.join(`cashier_${branchId}`);
+      } else {
+        socket.emit('socket_error', { message: 'Access denied to cashier room' });
       }
     });
 
@@ -151,6 +159,8 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
       const allowed = ['driver', 'delivery_manager', 'branch_manager', 'restaurant_admin', 'business_owner', 'admin'];
       if (await canAccessBranch(socket, branchId, allowed)) {
         socket.join(`delivery_${branchId}`);
+      } else {
+        socket.emit('socket_error', { message: 'Access denied to delivery room' });
       }
     });
 
@@ -167,8 +177,10 @@ export const initSocket = (server: HTTPServer): SocketIOServer => {
             table.organizationId.toString() === socket.data.user.organizationId)
         ) {
           socket.join(`table_${tableId}`);
+          return;
         }
       }
+      socket.emit('socket_error', { message: 'Access denied to table room' });
     });
   });
 

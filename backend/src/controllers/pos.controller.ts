@@ -443,8 +443,10 @@ export const settleOrderPayment = async (
       amount,
       discount = 0,
       reference,
+      transactionReference,
       splits,
     } = req.body;
+    const singleRef = reference || transactionReference;
 
     const updatedOrder = await runWithTransaction(async (dbSession) => {
       const orderQuery = Order.findById(id);
@@ -482,13 +484,13 @@ export const settleOrderPayment = async (
         ? splits.map((s: any) => ({
             method: s.method || 'cash',
             amount: Number(s.amount) || 0,
-            reference: s.reference,
+            reference: s.reference || s.transactionReference,
           }))
         : [
             {
               method,
               amount: amount !== undefined ? Number(amount) : currentRemaining,
-              reference,
+              reference: singleRef,
             },
           ];
 

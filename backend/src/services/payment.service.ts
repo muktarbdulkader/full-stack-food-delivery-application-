@@ -1,6 +1,14 @@
 import axios from 'axios';
 import crypto from 'crypto';
+import fs from 'fs';
+import https from 'https';
+import path from 'path';
 import { env } from '../config/env';
+import {
+  generateNonce,
+  generateTimestamp,
+  signTelebirrRequest,
+} from '../utils/telebirr-signature';
 
 let MPesaClass: any = null;
 try {
@@ -153,9 +161,132 @@ export const mpesaEthiopiaService = {
     }
   },
 };
+const normalizePemPrivateKey = (raw: string): string => {
+  const trimmed = raw.replace(/\\n/g, '\n').trim();
+  if (trimmed.includes('-----BEGIN')) {
+    return trimmed;
+  }
+  const cleanB64 = trimmed.replace(/\s+/g, '');
+  const lines = cleanB64.match(/.{1,64}/g) || [cleanB64];
+  return `-----BEGIN PRIVATE KEY-----\n${lines.join('\n')}\n-----END PRIVATE KEY-----\n`;
+};
 
-// Telebirr Service (Ethiopia)
+let cachedTelebirrPrivateKey: string | null = null;
+let warnedMissingTelebirrKey = false;
+
+const getTelebirrPrivateKey = (): string | null => {
+  if (cachedTelebirrPrivateKey) return cachedTelebirrPrivateKey;
+
+  if (env.telebirrPrivateKey && !isPlaceholder(env.telebirrPrivateKey)) {
+    cachedTelebirrPrivateKey = normalizePemPrivateKey(env.telebirrPrivateKey);
+    return cachedTelebirrPrivateKey;
+  }
+
+  if (!env.telebirrPrivateKeyPath || isPlaceholder(env.telebirrPrivateKeyPath)) {
+    return null;
+  }
+  const resolvedPath = path.isAbsolute(env.telebirrPrivateKeyPath)
+    ? env.telebirrPrivateKeyPath
+    : path.resolve(process.cwd(), env.telebirrPrivateKeyPath);
+
+  if (!fs.existsSync(resolvedPath)) {
+    if (!warnedMissingTelebirrKey) {
+      warnedMissingTelebirrKey = true;
+      console.warn(`⚠️ Telebirr private key file not found at ${resolvedPath}; Telebirr live API disabled`);
+    }
+    return null;
+  }
+
+  cachedTelebirrPrivateKey = normalizePemPrivateKey(fs.readFileSync(resolvedPath, 'utf8'));
+  return cachedTelebirrPrivateKey;
+};
+
+const getTelebirrMissingFields = (): string[] => {
+  const missing: string[] = [];
+  if (!getTelebirrPrivateKey()) missing.push('TELEBIRR_PRIVATE_KEY / TELEBIRR_PRIVATE_KEY_PATH');
+  if (isPlaceholder(env.telebirrBaseUrl)) missing.push('TELEBIRR_BASE_URL');
+  if (isPlaceholder(env.telebirrFabricAppId)) missing.push('TELEBIRR_FABRIC_APP_ID');
+  if (isPlaceholder(env.telebirrAppSecret)) missing.push('TELEBIRR_APP_SECRET');
+  if (isPlaceholder(env.telebirrMerchantAppId)) missing.push('TELEBIRR_MERCHANT_APP_ID');
+  if (isPlaceholder(env.telebirrMerchantCode)) missing.push('TELEBIRR_MERCHANT_CODE');
+  return missing;
+};
+
+const isTelebirrConfigured = (): boolean => getTelebirrMissingFields().length === 0;
+
+const useSandboxTlsFallback =
+  env.nodeEnv !== 'production' &&
+  (/https:\/\/\d+\.\d+\.\d+\.\d+/.test(env.telebirrBaseUrl || '') ||
+    process.env.TELEBIRR_ALLOW_SELF_SIGNED === 'true');
+
+const telebirrHttp = axios.create({
+  baseURL: (env.telebirrBaseUrl || 'https://developerportal.ethiotelebirr.et:38443/apiaccess/payment/gateway').replace(/\/$/, ''),
+  timeout: env.telebirrTimeout || 15000,
+  httpsAgent: useSandboxTlsFallback ? new https.Agent({ rejectUnauthorized: false }) : undefined,
+  headers: {
+    'Content-Type': 'application/json',
+  },
+});
+
+let cachedFabricToken: string | null = null;
+let tokenExpiry = 0;
+
+interface TelebirrApiResponse {
+  result?: string;
+  code?: string | number;
+  msg?: string;
+  token?: string;
+  biz_content?: {
+    prepay_id?: string;
+    merch_order_id?: string;
+    payment_order_id?: string;
+    trans_id?: string;
+    trade_status?: string;
+    order_status?: string;
+    total_amount?: string;
+  };
+}
+
+const getFabricToken = async (): Promise<string> => {
+  if (cachedFabricToken && Date.now() < tokenExpiry) {
+    return cachedFabricToken;
+  }
+
+  const response = await telebirrHttp.post<TelebirrApiResponse>(
+    '/payment/v1/token',
+    {
+      appSecret: env.telebirrAppSecret,
+    },
+    {
+      headers: {
+        'X-APP-Key': env.telebirrFabricAppId,
+      },
+    }
+  );
+
+  const token = response.data.token;
+
+  if (!token) {
+    throw new Error(
+      `Telebirr authentication failed: ${response.data.msg || 'Token missing'}`
+    );
+  }
+
+  cachedFabricToken = token.startsWith('Bearer ')
+    ? token
+    : `Bearer ${token}`;
+
+  tokenExpiry = Date.now() + 50 * 60 * 1000;
+
+  return cachedFabricToken;
+};
+
+// Telebirr Ethiopia Payment Service
 export const telebirrService = {
+
+  /**
+   * INITIATE PAYMENT
+   */
   async initiatePayment(
     _phone: string,
     amount: number,
@@ -163,84 +294,253 @@ export const telebirrService = {
   ): Promise<{
     success: boolean;
     outTradeNo?: string;
+    prepayId?: string;
     toPayUrl?: string;
     simulated?: boolean;
     message: string;
   }> {
-    if (isPlaceholder(env.telebirrAppId) || isPlaceholder(env.telebirrAppKey)) {
-      const outTradeNo = `TB-SIM-${orderId.slice(-6)}-${Date.now()}`;
-      return {
-        success: true,
-        simulated: true,
-        outTradeNo,
-        message: 'Telebirr payment initiated (development sandbox simulation)',
-      };
-    }
 
     try {
-      const timestamp = Date.now().toString();
-      const nonce = Math.random().toString(36).substring(7);
-
-      const payload = {
-        appId: env.telebirrAppId,
-        appKey: env.telebirrAppKey,
-        nonce,
-        notifyUrl: `${env.baseUrl}/api/payments/telebirr/callback`,
-        outTradeNo: orderId,
-        receiveName: 'FoodHub',
-        returnUrl: `${env.frontendUrl}/orders`,
-        shortCode: env.telebirrShortCode,
-        subject: `FoodHub Order ${orderId.slice(-8)}`,
-        timeoutExpress: '30',
-        timestamp,
-        totalAmount: amount.toFixed(2),
-      };
-
-      const response = await axios.post(
-        env.telebirrApiUrl || 'https://api.ethiotelecom.et/payment/initiate',
-        payload,
-        { headers: { 'Content-Type': 'application/json' }, timeout: 10000 }
-      );
-
-      if (response.data.code === '0') {
+      if (!Number.isFinite(amount) || amount <= 0) {
         return {
-          success: true,
-          outTradeNo: response.data.data?.outTradeNo || orderId,
-          toPayUrl: response.data.data?.toPayUrl,
-          message: 'Redirecting to Telebirr',
+          success: false,
+          message: 'Invalid payment amount',
         };
       }
 
-      return { success: false, message: response.data.msg || 'Payment failed' };
+      // Generate a unique merchant transaction ID.
+      const outTradeNo =
+        `FG${orderId.replace(/[^a-zA-Z0-9]/g, '').slice(-20)}${Date.now()}`;
+
+      const telebirrPrivateKey = getTelebirrPrivateKey();
+      const missingFields = getTelebirrMissingFields();
+      if (!isTelebirrConfigured() || !telebirrPrivateKey) {
+        if (env.nodeEnv !== 'production') {
+          console.log(
+            `💳 [Telebirr Simulated] Missing ${missingFields.join(', ')} | Amount: ${amount} ETB | Order: ${orderId} | Tx: ${outTradeNo}`
+          );
+          return {
+            success: true,
+            simulated: true,
+            outTradeNo,
+            message: `Telebirr payment simulated (missing: ${missingFields.join(', ')})`,
+          };
+        }
+        return {
+          success: false,
+          message: `Telebirr configuration incomplete (missing: ${missingFields.join(', ')})`,
+        };
+      }
+
+      console.log(
+        `📡 [Telebirr] Calling ${env.telebirrBaseUrl} | Amount: ${amount} ETB | Order: ${orderId} | Tx: ${outTradeNo}`
+      );
+      const token = await getFabricToken();
+
+      const payload: Record<string, any> = {
+        timestamp: generateTimestamp(),
+        nonce_str: generateNonce(),
+        method: 'payment.preorder',
+        version: '1.0',
+
+        biz_content: {
+          appid: env.telebirrMerchantAppId,
+          merch_code: env.telebirrMerchantCode,
+          merch_order_id: outTradeNo,
+
+          notify_url: env.telebirrNotifyUrl,
+          redirect_url: env.telebirrReturnUrl,
+
+          trade_type: 'Checkout',
+          title: `FoodieGo Order ${orderId.slice(-8)}`,
+          total_amount: amount.toFixed(2),
+          trans_currency: 'ETB',
+          timeout_express: '120m',
+          business_type: 'BuyGoods',
+        },
+      };
+
+      payload.sign = signTelebirrRequest(
+        payload,
+        telebirrPrivateKey
+      );
+
+      payload.sign_type = 'SHA256WithRSA';
+
+      const response = await telebirrHttp.post<TelebirrApiResponse>(
+        '/payment/v1/merchant/preOrder',
+        payload,
+        {
+          headers: {
+            'X-APP-Key': env.telebirrFabricAppId,
+            Authorization: token,
+          },
+        }
+      );
+
+      const result = response.data;
+
+      if (
+        String(result.code) !== '0' ||
+        result.result === 'FAIL'
+      ) {
+        console.error('Telebirr order error:', result);
+
+        return {
+          success: false,
+          message: result.msg || 'Telebirr order creation failed',
+        };
+      }
+
+      const prepayId = result.biz_content?.prepay_id;
+
+      if (!prepayId) {
+        return {
+          success: false,
+          message: 'Telebirr did not return a payment reference',
+        };
+      }
+
+      // Generate checkout request using the same merchant
+      // RSA private key and signed checkout parameters.
+      const checkoutPayload: Record<string, any> = {
+        appid: env.telebirrMerchantAppId,
+        merch_code: env.telebirrMerchantCode,
+        nonce_str: generateNonce(),
+        prepay_id: prepayId,
+        timestamp: generateTimestamp(),
+      };
+
+      const checkoutSign = signTelebirrRequest(
+        checkoutPayload,
+        telebirrPrivateKey
+      );
+
+      const rawRequest = new URLSearchParams({
+        ...checkoutPayload,
+        sign: checkoutSign,
+        sign_type: 'SHA256WithRSA',
+      }).toString();
+
+      // Do not guess the checkout URL.
+      // Set it from the official C2B WebCheckout demo.
+      const toPayUrl = env.telebirrWebCheckoutUrl
+        ? `${env.telebirrWebCheckoutUrl}${env.telebirrWebCheckoutUrl.includes('?') ? '&' : '?'}${rawRequest}`
+        : undefined;
+
+      return {
+        success: true,
+        outTradeNo,
+        prepayId,
+        toPayUrl,
+        message: toPayUrl
+          ? 'Telebirr checkout created successfully'
+          : 'Payment order created; checkout URL configuration is missing',
+      };
+
     } catch (error: any) {
-      console.error('Telebirr Error:', error?.message || error);
-      return { success: false, message: 'Telebirr service unavailable' };
+      console.error(
+        'Telebirr initiation error:',
+        error.response?.data || error.message
+      );
+
+      return {
+        success: false,
+        message: 'Unable to initiate Telebirr payment',
+      };
     }
   },
 
+  /**
+   * VERIFY PAYMENT
+   */
   async verifyPayment(outTradeNo: string): Promise<{
     status: 'pending' | 'paid' | 'failed';
     amount?: number;
+    paymentOrderId?: string;
+    transactionId?: string;
   }> {
-    if (isPlaceholder(env.telebirrAppId)) {
-      return { status: 'pending' };
-    }
+
     try {
-      const response = await axios.post(
-        env.telebirrApiUrl || 'https://api.ethiotelecom.et/payment/query',
-        { appId: env.telebirrAppId, outTradeNo },
-        { timeout: 8000 }
+      const telebirrPrivateKey = getTelebirrPrivateKey();
+      if (!isTelebirrConfigured() || !telebirrPrivateKey) {
+        return { status: 'pending' };
+      }
+
+      const token = await getFabricToken();
+
+      const payload: Record<string, any> = {
+        timestamp: generateTimestamp(),
+        nonce_str: generateNonce(),
+        method: 'payment.queryorder',
+        version: '1.0',
+
+        biz_content: {
+          appid: env.telebirrMerchantAppId,
+          merch_code: env.telebirrMerchantCode,
+          merch_order_id: outTradeNo,
+        },
+      };
+
+      payload.sign = signTelebirrRequest(
+        payload,
+        telebirrPrivateKey
       );
 
-      if (response.data.tradeStatus === 'SUCCESS') {
-        return { status: 'paid', amount: Number(response.data.totalAmount) };
+      payload.sign_type = 'SHA256WithRSA';
+
+      const response = await telebirrHttp.post<TelebirrApiResponse>(
+        '/payment/v1/merchant/queryOrder',
+        payload,
+        {
+          headers: {
+            'X-APP-Key': env.telebirrFabricAppId,
+            Authorization: token,
+          },
+        }
+      );
+
+      const result = response.data;
+
+      if (String(result.code) !== '0') {
+        return { status: 'pending' };
       }
-      return { status: 'pending' };
-    } catch {
+
+      const details = result.biz_content;
+
+      if (!details) {
+        return { status: 'pending' };
+      }
+
+      switch (details.trade_status) {
+
+        case 'PAY_SUCCESS':
+          return {
+            status: 'paid',
+            amount: Number(details.total_amount),
+            paymentOrderId: details.payment_order_id,
+            transactionId: details.trans_id,
+          };
+
+        case 'PAY_FAILED':
+        case 'ORDER_CLOSED':
+          return { status: 'failed' };
+
+        default:
+          return { status: 'pending' };
+      }
+
+    } catch (error: any) {
+      console.error(
+        'Telebirr verification error:',
+        error.response?.data || error.message
+      );
+
       return { status: 'pending' };
     }
   },
 };
+
 
 // CBE Birr Service (Commercial Bank of Ethiopia)
 export const cbeBirrService = {

@@ -94,7 +94,7 @@ interface TableTabData {
 }
 
 const WaiterStation = () => {
-  const { user: staffUser } = useSelector((state: RootState) => state.staffAuth);
+  const staffUser = useSelector((state: RootState) => state.staffAuth.staffUser);
 
   const [activeTab, setActiveTab] = useState<'buzzers' | 'readyOrders' | 'tables' | 'orderMenu'>('buzzers');
   const [buzzers, setBuzzers] = useState<WaiterCall[]>([]);

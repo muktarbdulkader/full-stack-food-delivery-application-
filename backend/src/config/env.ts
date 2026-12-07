@@ -25,10 +25,19 @@ export const env = {
   mpesaServiceProviderCode: process.env.MPESA_SERVICE_PROVIDER_CODE || '',
   
   // Telebirr (Ethio Telecom)
-  telebirrAppId: process.env.TELEBIRR_APP_ID || '',
-  telebirrAppKey: process.env.TELEBIRR_APP_KEY || '',
-  telebirrShortCode: process.env.TELEBIRR_SHORT_CODE || '',
-  telebirrApiUrl: process.env.TELEBIRR_API_URL || '',
+  telebirrBaseUrl: process.env.TELEBIRR_BASE_URL || '',
+  telebirrFabricAppId: process.env.TELEBIRR_FABRIC_APP_ID || '',
+  telebirrAppSecret: process.env.TELEBIRR_APP_SECRET || '',
+  telebirrMerchantAppId: process.env.TELEBIRR_MERCHANT_APP_ID || '',
+  telebirrMerchantCode: process.env.TELEBIRR_MERCHANT_CODE || '',
+  telebirrPrivateKey: process.env.TELEBIRR_PRIVATE_KEY || '',
+  telebirrPrivateKeyPath: process.env.TELEBIRR_PRIVATE_KEY_PATH || '',
+  telebirrPublicKeyPath: process.env.TELEBIRR_PUBLIC_KEY_PATH || '',
+  telebirrNotifyUrl: process.env.TELEBIRR_NOTIFY_URL || '',
+  telebirrReturnUrl: process.env.TELEBIRR_RETURN_URL || '',
+  telebirrWebCheckoutUrl: process.env.TELEBIRR_WEB_CHECKOUT_URL || '',
+  telebirrTimeout: Number(process.env.TELEBIRR_TIMEOUT || 15000),
+
   
   // CBE Birr (Commercial Bank of Ethiopia)
   cbeBirrMerchantId: process.env.CBEBIRR_MERCHANT_ID || '',
