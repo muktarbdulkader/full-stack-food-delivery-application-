@@ -422,11 +422,18 @@ export const telebirrService = {
         sign_type: 'SHA256WithRSA',
       }).toString();
 
-      // Do not guess the checkout URL.
-      // Set it from the official C2B WebCheckout demo.
-      const toPayUrl = env.telebirrWebCheckoutUrl
-        ? `${env.telebirrWebCheckoutUrl}${env.telebirrWebCheckoutUrl.includes('?') ? '&' : '?'}${rawRequest}`
-        : undefined;
+      let toPayUrl: string | undefined;
+      if (env.telebirrWebCheckoutUrl) {
+        const cleanBase = env.telebirrWebCheckoutUrl.replace(/[?&]+$/, '');
+        const separator = cleanBase.includes('?') ? '&' : '?';
+        toPayUrl = `${cleanBase}${separator}${rawRequest}&version=1.0&trade_type=Checkout`;
+      }
+
+      if (toPayUrl) {
+        console.log(`✅ [Telebirr] PreOrder created (prepayId=${prepayId}) -> WebCheckout URL ready`);
+      } else {
+        console.warn(`⚠️ [Telebirr] PreOrder created (prepayId=${prepayId}) but TELEBIRR_WEB_CHECKOUT_URL is missing`);
+      }
 
       return {
         success: true,

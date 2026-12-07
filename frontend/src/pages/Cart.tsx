@@ -15,6 +15,8 @@ const Cart = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [paymentStatus, setPaymentStatus] = useState<'idle' | 'processing' | 'success' | 'failed'>('idle');
+  const [telebirrPayUrl, setTelebirrPayUrl] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string>('');
 
   const [location, setLocation] = useState({
     address: '',
@@ -112,7 +114,16 @@ const Cart = () => {
 
         if (paymentRes.data.data.success) {
           if (paymentRes.data.data.payUrl) {
-            window.location.href = paymentRes.data.data.payUrl;
+            const url = paymentRes.data.data.payUrl as string;
+            setTelebirrPayUrl(url);
+            setStatusMessage('Redirecting you to Telebirr secure checkout...');
+            window.location.assign(url);
+          } else if (paymentMethod === 'telebirr') {
+            setPaymentStatus('failed');
+            setError(
+              paymentRes.data.data.message ||
+                'Telebirr checkout URL was not returned by the server. Please verify TELEBIRR_WEB_CHECKOUT_URL.'
+            );
           } else {
             pollPaymentStatus(orderId);
           }
@@ -201,13 +212,25 @@ const Cart = () => {
           <div className="bg-white rounded-3xl p-8 max-w-sm w-full text-center shadow-2xl border border-orange-100 animate-scale-in">
             <div className="w-16 h-16 border-4 border-orange-500 border-t-transparent rounded-full animate-spin mx-auto mb-5" />
             <h3 className="font-display font-bold text-xl text-slate-900 mb-2">
-              Waiting for Confirmation
+              {telebirrPayUrl ? 'Opening Telebirr Checkout' : 'Waiting for Confirmation'}
             </h3>
             <p className="text-sm text-slate-600 mb-4">
-              {paymentMethod === 'telebirr' && '📱 Enter your Telebirr PIN on your phone'}
-              {paymentMethod === 'mpesa' && '📱 Enter your M-Pesa PIN on your Safaricom phone'}
-              {paymentMethod === 'cbebirr' && '📱 Confirm payment on your CBE Birr app'}
+              {telebirrPayUrl
+                ? statusMessage || 'Redirecting to Telebirr Web Checkout...'
+                : paymentMethod === 'telebirr'
+                ? '📱 Confirm payment in Telebirr'
+                : paymentMethod === 'mpesa'
+                ? '📱 Enter your M-Pesa PIN on your Safaricom phone'
+                : '📱 Confirm payment on your CBE Birr app'}
             </p>
+            {telebirrPayUrl && (
+              <a
+                href={telebirrPayUrl}
+                className="inline-block mb-3 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition"
+              >
+                Open Telebirr Checkout Now →
+              </a>
+            )}
             <p className="text-xs text-slate-400 font-semibold">Please keep this window open...</p>
           </div>
         </div>
