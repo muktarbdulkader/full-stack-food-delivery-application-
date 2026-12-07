@@ -22,9 +22,13 @@ export interface AdminRegisterData {
 
 export interface User {
   id: string;
+  _id?:string
   name: string;
   email: string;
   role: 'user' | 'admin';
+  organizationId?: string;
+  branchId?: string;
+  permissions?: string[];
 }
 
 export interface AuthResponse {

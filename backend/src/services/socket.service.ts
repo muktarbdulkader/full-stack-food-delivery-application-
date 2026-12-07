@@ -54,11 +54,19 @@ export const emitWaiterCall = (branchId: string, requestData: any): void => {
     io.to(`branch_${branchId}`).emit('waiter_called', requestData);
   }
 };
-
-export const emitTableStatusUpdate = (branchId: string, tableId: string, status: string): void => {
+export const emitTableStatusUpdate = (
+  branchId: string,
+  tableId: string,
+  status: string,
+  organizationId?: string
+): void => {
   if (io) {
-    io.to(`table_${tableId}`).emit('table_status_changed', { tableId, status });
-    io.to(`branch_${branchId}`).emit('table_status_changed', { tableId, status });
+    const payload = { tableId, branchId, status, organizationId };
+    io.to(`table_${tableId}`).emit('table_status_changed', payload);
+    io.to(`branch_${branchId}`).emit('table_status_changed', payload);
+    if (organizationId) {
+      io.to(`org_${organizationId}`).emit('table_status_changed', payload);
+    }
   }
 };
 
