@@ -216,7 +216,9 @@ const isTelebirrConfigured = (): boolean => getTelebirrMissingFields().length ==
 
 const useSandboxTlsFallback =
   env.nodeEnv !== 'production' &&
-  (/https:\/\/\d+\.\d+\.\d+\.\d+/.test(env.telebirrBaseUrl || '') ||
+  (/https:\/\/(\d+\.\d+\.\d+\.\d+|developerportal\.ethiotelebirr\.et)/.test(
+    env.telebirrBaseUrl || ''
+  ) ||
     process.env.TELEBIRR_ALLOW_SELF_SIGNED === 'true');
 
 const telebirrHttp = axios.create({

@@ -924,6 +924,20 @@ test('FoodHub Multi-Tenant Restaurant ERP Integration Suite', async (t) => {
     assert.equal(telebirrInit.status, 200);
     assert.equal(telebirrInit.body.status, 'success');
 
+    // Telebirr Fabric callback format settles the order idempotently
+    const telebirrCb = await api('/payments/telebirr/callback', {
+      method: 'POST',
+      body: {
+        merch_order_id: telebirrInit.body.data.transactionId,
+        trade_status: 'PAY_SUCCESS',
+        trans_id: 'TB-TRANS-998877',
+        total_amount: telebirrOrder.body.data.order.totalAmount,
+      },
+    });
+    assert.equal(telebirrCb.status, 200);
+    const paidTelebirrOrder = await Order.findById(telebirrOrder.body.data.order._id).lean();
+    assert.equal(paidTelebirrOrder.payment.status, 'paid');
+
     // Driver A sees NO unassigned deliveries before assignment
     const driverBefore = await api('/delivery-dispatch', { token: state.driverAToken });
     assert.equal(driverBefore.status, 200);

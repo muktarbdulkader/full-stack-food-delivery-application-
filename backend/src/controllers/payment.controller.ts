@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
+import mongoose from 'mongoose';
 import { Order } from '../models/Order.model';
 import { User } from '../models/User.model';
 import { TableSession } from '../models/TableSession.model';
@@ -176,9 +177,11 @@ export const mpesaCallback = async (
 
     const orClauses: any[] = [];
     if (transactionId) orClauses.push({ 'payment.transactionId': transactionId });
-    if (reference) orClauses.push({ _id: reference });
+    if (reference && mongoose.Types.ObjectId.isValid(String(reference))) {
+      orClauses.push({ _id: reference });
+    }
 
-    const order = await Order.findOne({ $or: orClauses });
+    const order = orClauses.length > 0 ? await Order.findOne({ $or: orClauses }) : null;
 
     if (order) {
       if (resultCode === '0' || resultCode === 'INS-0') {
@@ -219,19 +222,28 @@ export const telebirrCallback = async (
       return;
     }
 
-    const { outTradeNo, tradeStatus, tradeNo, totalAmount } = req.body;
-    const order = await Order.findOne({
-      $or: [{ _id: outTradeNo }, { 'payment.transactionId': outTradeNo }],
-    });
+    const rawOrderRef = req.body.outTradeNo || req.body.merch_order_id;
+    const rawTradeStatus = String(req.body.tradeStatus || req.body.trade_status || '');
+    const rawTradeNo = req.body.tradeNo || req.body.trans_id || req.body.payment_order_id;
+    const rawAmount = req.body.totalAmount ?? req.body.total_amount;
+
+    const tbOrClauses: any[] = [];
+    if (rawOrderRef) {
+      tbOrClauses.push({ 'payment.transactionId': rawOrderRef });
+      if (mongoose.Types.ObjectId.isValid(String(rawOrderRef))) {
+        tbOrClauses.push({ _id: rawOrderRef });
+      }
+    }
+    const order = tbOrClauses.length > 0 ? await Order.findOne({ $or: tbOrClauses }) : null;
 
     if (order) {
-      if (tradeStatus === 'SUCCESS' || tradeStatus === 'TRADE_SUCCESS') {
-        const txId = String(tradeNo || outTradeNo);
+      if (['SUCCESS', 'TRADE_SUCCESS', 'PAY_SUCCESS', 'Completed'].includes(rawTradeStatus)) {
+        const txId = String(rawTradeNo || rawOrderRef);
         const { duplicate } = await applyVerifiedCallbackSettlement(
           order,
           'telebirr',
           txId,
-          totalAmount !== undefined ? Number(totalAmount) : undefined
+          rawAmount !== undefined ? Number(rawAmount) : undefined
         );
         if (!duplicate) {
           const user = await User.findById(order.user);
@@ -264,9 +276,14 @@ export const cbeBirrCallback = async (
     }
 
     const { referenceId, status, transactionId, amount } = req.body;
-    const order = await Order.findOne({
-      $or: [{ 'payment.transactionId': referenceId }, { _id: referenceId }],
-    });
+    const cbeOrClauses: any[] = [];
+    if (referenceId) {
+      cbeOrClauses.push({ 'payment.transactionId': referenceId });
+      if (mongoose.Types.ObjectId.isValid(String(referenceId))) {
+        cbeOrClauses.push({ _id: referenceId });
+      }
+    }
+    const order = cbeOrClauses.length > 0 ? await Order.findOne({ $or: cbeOrClauses }) : null;
 
     if (order) {
       if (status === 'SUCCESS') {
