@@ -1,5 +1,8 @@
 import mongoose, { Document, Schema } from 'mongoose';
 
+export type ItemPrepStatus = 'pending' | 'accepted' | 'preparing' | 'ready';
+export type ItemServingStatus = 'pending' | 'ready' | 'served';
+
 export interface IOrderItem {
   food: mongoose.Types.ObjectId;
   quantity: number;
@@ -9,6 +12,8 @@ export interface IOrderItem {
   instructions?: string;
   station?: string;
   isKitchenReady?: boolean;
+  prepStatus?: ItemPrepStatus;
+  servingStatus?: ItemServingStatus;
 }
 
 export interface ILocation {
@@ -20,12 +25,37 @@ export interface ILocation {
   lng?: number;
 }
 
+export interface IPaymentEntry {
+  amount: number;
+  method: 'cash' | 'card' | 'mpesa' | 'telebirr' | 'cbebirr';
+  transactionId?: string;
+  reference?: string;
+  paidAt: Date;
+  collectedBy?: mongoose.Types.ObjectId;
+  status: 'paid' | 'failed';
+}
+
+export interface IRefundEntry {
+  amount: number;
+  reason: string;
+  method: string;
+  status: 'pending' | 'completed' | 'failed' | 'manual_recorded';
+  providerStatus?: string;
+  refundedBy?: mongoose.Types.ObjectId;
+  refundedAt: Date;
+  reference?: string;
+}
+
 export interface IPayment {
   method: 'cash' | 'card' | 'mpesa' | 'telebirr' | 'cbebirr';
-  status: 'pending' | 'paid' | 'failed' | 'refunded';
+  status: 'unpaid' | 'pending' | 'partially_paid' | 'paid' | 'failed' | 'refunded';
+  paidAmount?: number;
+  balanceDue?: number;
   transactionId?: string;
   paidAt?: Date;
   confirmedBy?: mongoose.Types.ObjectId;
+  payments?: IPaymentEntry[];
+  refunds?: IRefundEntry[];
 }
 
 export interface IDeliveryTracking {
@@ -52,8 +82,8 @@ export interface IOrder extends Document {
   orderType: 'delivery' | 'dine_in' | 'takeaway';
   organizationId?: mongoose.Types.ObjectId;
   branchId?: mongoose.Types.ObjectId;
-  user?: mongoose.Types.ObjectId; // Optional for QR dine-in guests
-  // Dine-in fields
+  user?: mongoose.Types.ObjectId;
+  createdByStaff?: mongoose.Types.ObjectId;
   tableId?: mongoose.Types.ObjectId;
   tableNumber?: string;
   tableSessionId?: mongoose.Types.ObjectId;
@@ -65,6 +95,18 @@ export interface IOrder extends Document {
   discount?: number;
   totalAmount: number;
   status: OrderStatus;
+  kitchenStatus?: 'pending' | 'accepted' | 'preparing' | 'ready';
+  servingStatus?: 'pending' | 'ready_to_serve' | 'served';
+  deliveryStatus?:
+    | 'none'
+    | 'pending_assignment'
+    | 'assigned'
+    | 'picked_up'
+    | 'on_the_way'
+    | 'delivered'
+    | 'failed'
+    | 'cancelled';
+  priority?: 'normal' | 'rush' | 'vip';
   deliveryAddress?: string;
   location?: ILocation;
   payment: IPayment;
@@ -95,6 +137,16 @@ const orderItemSchema = new Schema<IOrderItem>(
     instructions: { type: String, default: '' },
     station: { type: String, default: 'Main Kitchen' },
     isKitchenReady: { type: Boolean, default: false },
+    prepStatus: {
+      type: String,
+      enum: ['pending', 'accepted', 'preparing', 'ready'],
+      default: 'pending',
+    },
+    servingStatus: {
+      type: String,
+      enum: ['pending', 'ready', 'served'],
+      default: 'pending',
+    },
   },
   { _id: false }
 );
@@ -111,6 +163,41 @@ const locationSchema = new Schema<ILocation>(
   { _id: false }
 );
 
+const paymentEntrySchema = new Schema<IPaymentEntry>(
+  {
+    amount: { type: Number, required: true, min: 0 },
+    method: {
+      type: String,
+      enum: ['cash', 'card', 'mpesa', 'telebirr', 'cbebirr'],
+      required: true,
+    },
+    transactionId: { type: String },
+    reference: { type: String },
+    paidAt: { type: Date, default: Date.now },
+    collectedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    status: { type: String, enum: ['paid', 'failed'], default: 'paid' },
+  },
+  { _id: false }
+);
+
+const refundEntrySchema = new Schema<IRefundEntry>(
+  {
+    amount: { type: Number, required: true, min: 0 },
+    reason: { type: String, required: true },
+    method: { type: String, required: true },
+    status: {
+      type: String,
+      enum: ['pending', 'completed', 'failed', 'manual_recorded'],
+      default: 'completed',
+    },
+    providerStatus: { type: String },
+    refundedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    refundedAt: { type: Date, default: Date.now },
+    reference: { type: String },
+  },
+  { _id: false }
+);
+
 const paymentSchema = new Schema<IPayment>(
   {
     method: {
@@ -120,12 +207,16 @@ const paymentSchema = new Schema<IPayment>(
     },
     status: {
       type: String,
-      enum: ['pending', 'paid', 'failed', 'refunded'],
-      default: 'pending',
+      enum: ['unpaid', 'pending', 'partially_paid', 'paid', 'failed', 'refunded'],
+      default: 'unpaid',
     },
-    transactionId: { type: String },
+    paidAmount: { type: Number, default: 0 },
+    balanceDue: { type: Number },
+    transactionId: { type: String, index: true, sparse: true },
     paidAt: { type: Date },
     confirmedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    payments: { type: [paymentEntrySchema], default: [] },
+    refunds: { type: [refundEntrySchema], default: [] },
   },
   { _id: false }
 );
@@ -170,6 +261,10 @@ const orderSchema = new Schema<IOrder>(
       type: Schema.Types.ObjectId,
       ref: 'User',
       index: true,
+    },
+    createdByStaff: {
+      type: Schema.Types.ObjectId,
+      ref: 'User',
     },
     tableId: {
       type: Schema.Types.ObjectId,
@@ -230,6 +325,35 @@ const orderSchema = new Schema<IOrder>(
       default: 'pending',
       index: true,
     },
+    kitchenStatus: {
+      type: String,
+      enum: ['pending', 'accepted', 'preparing', 'ready'],
+      default: 'pending',
+    },
+    servingStatus: {
+      type: String,
+      enum: ['pending', 'ready_to_serve', 'served'],
+      default: 'pending',
+    },
+    deliveryStatus: {
+      type: String,
+      enum: [
+        'none',
+        'pending_assignment',
+        'assigned',
+        'picked_up',
+        'on_the_way',
+        'delivered',
+        'failed',
+        'cancelled',
+      ],
+      default: 'none',
+    },
+    priority: {
+      type: String,
+      enum: ['normal', 'rush', 'vip'],
+      default: 'normal',
+    },
     deliveryAddress: {
       type: String,
       default: '',
@@ -237,7 +361,7 @@ const orderSchema = new Schema<IOrder>(
     location: locationSchema,
     payment: {
       type: paymentSchema,
-      default: () => ({ method: 'cash', status: 'pending' }),
+      default: () => ({ method: 'cash', status: 'unpaid', paidAmount: 0 }),
     },
     phone: {
       type: String,
