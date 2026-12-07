@@ -90,8 +90,11 @@ export const resolveQRScan = async (
       });
     }
 
-    // Load available menu for this branch
-    const menuFilter: Record<string, any> = { isAvailable: true };
+    // Load available menu strictly scoped to THIS restaurant organization
+    const menuFilter: Record<string, any> = {
+      isAvailable: true,
+      organizationId: organization._id,
+    };
     const foods = await Food.find(menuFilter).sort({ category: 1, name: 1 });
 
     // Distinct categories
@@ -203,6 +206,12 @@ export const placeDineInOrder = async (
     for (const item of items) {
       const food = await Food.findById(item.foodId);
       if (!food) throw createError(`Food item with ID ${item.foodId} not found`, 404);
+      if (
+        food.organizationId &&
+        food.organizationId.toString() !== organization._id.toString()
+      ) {
+        throw createError('Menu item does not belong to this restaurant', 403);
+      }
       if (!food.isAvailable) throw createError(`${food.name} is currently sold out`, 400);
 
       // Check portion sizing
@@ -262,10 +271,14 @@ export const placeDineInOrder = async (
       serviceCharge,
       totalAmount,
       status: 'confirmed',
+      kitchenStatus: 'pending',
+      servingStatus: 'pending',
       notes: specialInstructions || '',
       payment: {
         method: 'cash',
-        status: 'pending',
+        status: 'unpaid',
+        paidAmount: 0,
+        balanceDue: totalAmount,
       },
     });
 

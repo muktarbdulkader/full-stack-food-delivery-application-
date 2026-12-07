@@ -1,32 +1,38 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { Order } from '../models/Order.model';
+import { RestaurantTable } from '../models/RestaurantTable.model';
+import { AuditLog } from '../models/AuditLog.model';
 import { createError } from '../middlewares/error.middleware';
 import {
   emitOrderStatusUpdate,
-  emitOrderToKitchen,
+  emitTableStatusUpdate,
   getIO,
 } from '../services/socket.service';
+import {
+  TenantScopedRequest,
+  assertTenantRecord,
+  getTenantFilter,
+} from '../middlewares/tenant.middleware';
 
 // ─── GET Active Kitchen Orders ───────────────────────────────────────────────
-// GET /api/kds/orders?branchId=&station=
 export const getKitchenOrders = async (
-  req: Request,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { branchId, station } = req.query;
+    const { station } = req.query;
 
     const filter: Record<string, any> = {
-      status: { $in: ['pending', 'confirmed', 'preparing'] },
+      ...getTenantFilter(req, true),
+      status: { $in: ['pending', 'confirmed', 'preparing', 'ready'] },
     };
-    if (branchId) filter.branchId = branchId;
-    if (station) filter['items.station'] = station;
+    if (station && station !== 'all') filter['items.station'] = station;
 
     const orders = await Order.find(filter)
       .populate('items.food', 'name image category')
-      .populate('tableId', 'tableNumber area')
-      .sort({ createdAt: 1 }) // oldest first
+      .populate('tableId', 'tableNumber diningArea')
+      .sort({ createdAt: 1 })
       .lean();
 
     res.status(200).json({ status: 'success', data: { orders } });
@@ -36,18 +42,18 @@ export const getKitchenOrders = async (
 };
 
 // ─── GET Single Kitchen Order ─────────────────────────────────────────────────
-// GET /api/kds/orders/:id
 export const getKitchenOrder = async (
-  req: Request,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
     const order = await Order.findById(req.params.id)
       .populate('items.food', 'name image category')
-      .populate('tableId', 'tableNumber area');
+      .populate('tableId', 'tableNumber diningArea');
 
     if (!order) throw createError('Order not found', 404);
+    assertTenantRecord(req, order.organizationId, 'Order');
 
     res.status(200).json({ status: 'success', data: { order } });
   } catch (error) {
@@ -55,33 +61,86 @@ export const getKitchenOrder = async (
   }
 };
 
-// ─── START Preparation ────────────────────────────────────────────────────────
-// PATCH /api/kds/orders/:id/start
-export const startPreparation = async (
-  req: Request,
+// ─── ACCEPT Kitchen Ticket (PENDING -> ACCEPTED) ──────────────────────────────
+export const acceptKitchenOrder = async (
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
     const order = await Order.findById(req.params.id);
     if (!order) throw createError('Order not found', 404);
+    assertTenantRecord(req, order.organizationId, 'Order');
 
-    if (order.status !== 'confirmed' && order.status !== 'pending') {
+    order.kitchenStatus = 'accepted';
+    if (order.status === 'pending') {
+      order.status = 'confirmed';
+    }
+    order.items.forEach((item) => {
+      if (item.prepStatus === 'pending' || !item.prepStatus) {
+        item.prepStatus = 'accepted';
+      }
+    });
+    order.statusHistory = order.statusHistory ?? [];
+    order.statusHistory.push({
+      status: 'accepted',
+      timestamp: new Date(),
+      note: 'Ticket accepted by kitchen',
+    });
+    await order.save();
+
+    if (order.tableId || order.branchId) {
+      emitOrderStatusUpdate(
+        order.tableId?.toString() || '',
+        order._id.toString(),
+        'accepted',
+        order.branchId?.toString()
+      );
+    }
+
+    res.status(200).json({
+      status: 'success',
+      message: 'Kitchen ticket accepted',
+      data: { order },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ─── START Preparation (PENDING/CONFIRMED/ACCEPTED -> PREPARING) ───────────────
+export const startPreparation = async (
+  req: TenantScopedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const order = await Order.findById(req.params.id);
+    if (!order) throw createError('Order not found', 404);
+    assertTenantRecord(req, order.organizationId, 'Order');
+
+    if (!['confirmed', 'pending'].includes(order.status)) {
       throw createError(`Cannot start preparation for order in status: ${order.status}`, 400);
     }
 
     order.status = 'preparing';
+    order.kitchenStatus = 'preparing';
     order.preparationStartedAt = new Date();
+    order.items.forEach((item) => {
+      if (!item.isKitchenReady) {
+        item.prepStatus = 'preparing';
+      }
+    });
     order.statusHistory = order.statusHistory ?? [];
     order.statusHistory.push({ status: 'preparing', timestamp: new Date() });
     await order.save();
 
-    // Notify customer via table socket
-    if (order.tableId) {
+    if (order.tableId || order.branchId) {
       emitOrderStatusUpdate(
-        order.tableId.toString(),
+        order.tableId?.toString() || '',
         order._id.toString(),
-        'preparing'
+        'preparing',
+        order.branchId?.toString()
       );
     }
 
@@ -95,10 +154,9 @@ export const startPreparation = async (
   }
 };
 
-// ─── MARK Item Ready ──────────────────────────────────────────────────────────
-// PATCH /api/kds/orders/:id/items/:itemIndex/ready
+// ─── MARK Individual Item Ready ───────────────────────────────────────────────
 export const markItemReady = async (
-  req: Request,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
@@ -106,6 +164,7 @@ export const markItemReady = async (
     const { id, itemIndex } = req.params;
     const order = await Order.findById(id);
     if (!order) throw createError('Order not found', 404);
+    assertTenantRecord(req, order.organizationId, 'Order');
 
     const idx = parseInt(itemIndex, 10);
     if (isNaN(idx) || idx < 0 || idx >= order.items.length) {
@@ -113,15 +172,33 @@ export const markItemReady = async (
     }
 
     order.items[idx].isKitchenReady = true;
+    order.items[idx].prepStatus = 'ready';
+    order.items[idx].servingStatus = 'ready';
+
     const allReady = order.items.every((item) => item.isKitchenReady);
 
     if (allReady) {
       order.status = 'ready';
+      order.kitchenStatus = 'ready';
+      order.servingStatus = 'ready_to_serve';
       order.readyAt = new Date();
       order.statusHistory = order.statusHistory ?? [];
       order.statusHistory.push({ status: 'ready', timestamp: new Date() });
 
-      // Notify waiter room
+      if (order.tableId) {
+        const table = await RestaurantTable.findById(order.tableId);
+        if (table && table.status !== 'waiting_for_payment') {
+          table.status = 'food_ready';
+          await table.save();
+          emitTableStatusUpdate(
+            table.branchId.toString(),
+            table._id.toString(),
+            'food_ready',
+            table.organizationId.toString()
+          );
+        }
+      }
+
       const io = getIO();
       if (io && order.branchId) {
         io.to(`waiters_${order.branchId.toString()}`).emit('order_ready', {
@@ -131,12 +208,12 @@ export const markItemReady = async (
           branchId: order.branchId,
         });
       }
-      // Notify customer
-      if (order.tableId) {
+      if (order.tableId || order.branchId) {
         emitOrderStatusUpdate(
-          order.tableId.toString(),
+          order.tableId?.toString() || '',
           order._id.toString(),
-          'ready'
+          'ready',
+          order.branchId?.toString()
         );
       }
     }
@@ -154,26 +231,46 @@ export const markItemReady = async (
 };
 
 // ─── MARK Entire Order Ready ──────────────────────────────────────────────────
-// PATCH /api/kds/orders/:id/ready
 export const markOrderReady = async (
-  req: Request,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
     const order = await Order.findById(req.params.id);
     if (!order) throw createError('Order not found', 404);
+    assertTenantRecord(req, order.organizationId, 'Order');
 
-    if (!['confirmed', 'preparing'].includes(order.status)) {
+    if (!['pending', 'confirmed', 'preparing'].includes(order.status)) {
       throw createError(`Order is already ${order.status}`, 400);
     }
 
-    order.items.forEach((item) => (item.isKitchenReady = true));
+    order.items.forEach((item) => {
+      item.isKitchenReady = true;
+      item.prepStatus = 'ready';
+      item.servingStatus = 'ready';
+    });
     order.status = 'ready';
+    order.kitchenStatus = 'ready';
+    order.servingStatus = 'ready_to_serve';
     order.readyAt = new Date();
     order.statusHistory = order.statusHistory ?? [];
     order.statusHistory.push({ status: 'ready', timestamp: new Date() });
     await order.save();
+
+    if (order.tableId) {
+      const table = await RestaurantTable.findById(order.tableId);
+      if (table && table.status !== 'waiting_for_payment') {
+        table.status = 'food_ready';
+        await table.save();
+        emitTableStatusUpdate(
+          table.branchId.toString(),
+          table._id.toString(),
+          'food_ready',
+          table.organizationId.toString()
+        );
+      }
+    }
 
     const io = getIO();
     if (io && order.branchId) {
@@ -184,11 +281,12 @@ export const markOrderReady = async (
         branchId: order.branchId,
       });
     }
-    if (order.tableId) {
+    if (order.tableId || order.branchId) {
       emitOrderStatusUpdate(
-        order.tableId.toString(),
+        order.tableId?.toString() || '',
         order._id.toString(),
-        'ready'
+        'ready',
+        order.branchId?.toString()
       );
     }
 
@@ -202,45 +300,9 @@ export const markOrderReady = async (
   }
 };
 
-// ─── MARK Served ──────────────────────────────────────────────────────────────
-// PATCH /api/kds/orders/:id/served
-export const markOrderServed = async (
-  req: Request,
-  res: Response,
-  next: NextFunction
-): Promise<void> => {
-  try {
-    const order = await Order.findById(req.params.id);
-    if (!order) throw createError('Order not found', 404);
-
-    order.status = 'served';
-    order.servedAt = new Date();
-    order.statusHistory = order.statusHistory ?? [];
-    order.statusHistory.push({ status: 'served', timestamp: new Date() });
-    await order.save();
-
-    if (order.tableId) {
-      emitOrderStatusUpdate(
-        order.tableId.toString(),
-        order._id.toString(),
-        'served'
-      );
-    }
-
-    res.status(200).json({
-      status: 'success',
-      message: 'Order marked as SERVED',
-      data: { order },
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
 // ─── CANCEL from Kitchen ──────────────────────────────────────────────────────
-// PATCH /api/kds/orders/:id/cancel
 export const cancelKitchenOrder = async (
-  req: Request,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
@@ -248,6 +310,7 @@ export const cancelKitchenOrder = async (
     const { reason } = req.body;
     const order = await Order.findById(req.params.id);
     if (!order) throw createError('Order not found', 404);
+    assertTenantRecord(req, order.organizationId, 'Order');
 
     if (['served', 'delivered', 'cancelled'].includes(order.status)) {
       throw createError(`Cannot cancel order with status: ${order.status}`, 400);
@@ -262,11 +325,24 @@ export const cancelKitchenOrder = async (
     });
     await order.save();
 
-    if (order.tableId) {
+    await AuditLog.create({
+      userId: req.user?._id,
+      userName: req.user?.name,
+      userRole: req.user?.role,
+      organizationId: order.organizationId,
+      branchId: order.branchId,
+      action: 'ORDER_CANCELLED_KITCHEN',
+      entityType: 'Order',
+      entityId: order._id.toString(),
+      details: { reason },
+    });
+
+    if (order.tableId || order.branchId) {
       emitOrderStatusUpdate(
-        order.tableId.toString(),
+        order.tableId?.toString() || '',
         order._id.toString(),
-        'cancelled'
+        'cancelled',
+        order.branchId?.toString()
       );
     }
 
@@ -281,16 +357,15 @@ export const cancelKitchenOrder = async (
 };
 
 // ─── GET Kitchen Stats ────────────────────────────────────────────────────────
-// GET /api/kds/stats?branchId=
 export const getKitchenStats = async (
-  req: Request,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { branchId } = req.query;
-    const filter: Record<string, any> = {};
-    if (branchId) filter.branchId = branchId;
+    const filter: Record<string, any> = {
+      ...getTenantFilter(req, true),
+    };
 
     const [pending, confirmed, preparing, ready, served] = await Promise.all([
       Order.countDocuments({ ...filter, status: 'pending' }),
