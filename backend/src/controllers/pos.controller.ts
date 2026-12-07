@@ -46,7 +46,11 @@ const hasRefundAuthorization = (user: any): boolean => {
     return true;
   }
   const perms: string[] = user.permissions || [];
-  return perms.includes('payments.refund') || perms.includes('all');
+  return (
+    perms.includes('payments.refund') ||
+    perms.includes('pos.refund') ||
+    perms.includes('all')
+  );
 };
 
 // ─── CREATE POS Sale / Waiter Dine-in Table Order ──────────────────────────────
@@ -597,7 +601,6 @@ export const settleOrderPayment = async (
             tableSession.balanceDue = 0;
             tableSession.paymentStatus = 'paid';
             tableSession.status = 'settled';
-            tableSession.settledBy = req.user?._id as any;
             tableSession.settlementDetails = {
               method: paymentLines.map((l) => l.method).join('+'),
               settledAt: new Date(),

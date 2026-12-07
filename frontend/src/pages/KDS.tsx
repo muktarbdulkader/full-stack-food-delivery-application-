@@ -1,9 +1,8 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { adminApi } from '../services/api';
+import { createStaffSocket } from '../services/socket';
 
-const API = import.meta.env.VITE_API_URL ?? 'http://localhost:5000/api';
-
-// ─── Types ───────────────────────────────────────────────────────────────────
 interface KDSOrderItem {
   food: { _id: string; name: string; image?: string; category?: string };
   quantity: number;
@@ -13,6 +12,7 @@ interface KDSOrderItem {
   instructions?: string;
   station?: string;
   isKitchenReady?: boolean;
+  prepStatus?: 'pending' | 'accepted' | 'preparing' | 'ready';
 }
 
 interface KDSOrder {
@@ -21,6 +21,8 @@ interface KDSOrder {
   orderType: 'delivery' | 'dine_in' | 'takeaway';
   tableNumber?: string;
   status: 'pending' | 'confirmed' | 'preparing' | 'ready' | 'served' | 'cancelled';
+  kitchenStatus?: 'pending' | 'accepted' | 'preparing' | 'ready';
+  priority?: 'normal' | 'rush' | 'vip';
   items: KDSOrderItem[];
   notes?: string;
   createdAt: string;
@@ -34,26 +36,6 @@ interface KDSStats {
   ready: number;
   served: number;
 }
-
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-const getToken = () =>
-  localStorage.getItem('staffToken') ||
-  localStorage.getItem('adminToken') ||
-  localStorage.getItem('token') ||
-  '';
-
-const apiCall = async (path: string, method = 'GET', body?: object) => {
-  const res = await fetch(`${API}${path}`, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${getToken()}`,
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (!res.ok) throw new Error((await res.json()).message ?? 'Request failed');
-  return res.json();
-};
 
 const elapsedMinutes = (dateStr: string) =>
   Math.floor((Date.now() - new Date(dateStr).getTime()) / 60000);
@@ -69,10 +51,10 @@ const statusColor: Record<string, string> = {
 
 const statusLabel: Record<string, string> = {
   pending: '⏳ Pending',
-  confirmed: '📥 Confirmed',
-  preparing: '🔥 Cooking',
+  confirmed: '📥 Accepted',
+  preparing: '🔥 Preparing',
   ready: '✅ Ready',
-  served: '✔ Dispatched',
+  served: '✔ Served',
   cancelled: '✖ Cancelled',
 };
 
@@ -88,7 +70,6 @@ const orderTypeLabel: Record<string, string> = {
   delivery: '🛵 Delivery',
 };
 
-// ─── Timer Badge ──────────────────────────────────────────────────────────────
 const TimerBadge = ({ startedAt, createdAt }: { startedAt?: string; createdAt: string }) => {
   const [elapsed, setElapsed] = useState(0);
   const start = startedAt ?? createdAt;
@@ -118,19 +99,18 @@ const TimerBadge = ({ startedAt, createdAt }: { startedAt?: string; createdAt: s
   );
 };
 
-// ─── Order Card ───────────────────────────────────────────────────────────────
 const OrderCard = ({
   order,
+  onAccept,
   onStart,
   onReady,
-  onServed,
   onCancel,
   onItemReady,
 }: {
   order: KDSOrder;
+  onAccept: (id: string) => void;
   onStart: (id: string) => void;
   onReady: (id: string) => void;
-  onServed: (id: string) => void;
   onCancel: (id: string) => void;
   onItemReady: (id: string, idx: number) => void;
 }) => {
@@ -147,6 +127,7 @@ const OrderCard = ({
   const readyItemsCount = order.items.filter((i) => i.isKitchenReady).length;
   const totalItemsCount = order.items.length;
   const isAllItemsReady = readyItemsCount === totalItemsCount && totalItemsCount > 0;
+  const isAccepted = order.kitchenStatus === 'accepted';
 
   return (
     <motion.div
@@ -157,7 +138,6 @@ const OrderCard = ({
       transition={{ duration: 0.25 }}
       className={`bg-slate-900 border-2 ${cardBorder} rounded-3xl overflow-hidden flex flex-col shadow-2xl transition-all duration-200`}
     >
-      {/* Ticket Header */}
       <div className={`${statusColor[order.status]} p-3.5 sm:p-4 text-white flex items-center justify-between`}>
         <div>
           <div className="flex items-center gap-2">
@@ -167,6 +147,11 @@ const OrderCard = ({
             <span className="text-[11px] font-bold bg-black/30 backdrop-blur-md px-2 py-0.5 rounded-full uppercase tracking-wider">
               {statusLabel[order.status] ?? order.status}
             </span>
+            {order.priority && order.priority !== 'normal' && (
+              <span className="text-[10px] font-black bg-rose-700 text-white px-2 py-0.5 rounded-full uppercase">
+                {order.priority}
+              </span>
+            )}
           </div>
 
           {order.tableNumber ? (
@@ -191,7 +176,6 @@ const OrderCard = ({
         </div>
       </div>
 
-      {/* Item Progress Bar */}
       <div className="bg-slate-950 px-4 py-2 border-b border-slate-800 flex items-center justify-between text-xs text-slate-400">
         <span className="font-medium">
           Prep Progress ({readyItemsCount}/{totalItemsCount})
@@ -204,7 +188,6 @@ const OrderCard = ({
         </div>
       </div>
 
-      {/* Items Scroll Area (optimized for mobile touch) */}
       <div className="flex-1 p-3 sm:p-4 space-y-2.5 overflow-y-auto max-h-72 sm:max-h-80 touch-pan-y">
         {order.items.map((item, idx) => (
           <div
@@ -215,7 +198,6 @@ const OrderCard = ({
                 : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
             }`}
           >
-            {/* Food Thumbnail */}
             <div className="w-12 h-12 rounded-xl overflow-hidden bg-slate-800 flex-shrink-0 border border-slate-700/50">
               {item.food?.image ? (
                 <img src={item.food.image} alt={item.food.name} className="w-full h-full object-cover" />
@@ -224,7 +206,6 @@ const OrderCard = ({
               )}
             </div>
 
-            {/* Food Info & Check-off */}
             <div className="flex-1 min-w-0">
               <div className="flex items-start justify-between gap-1">
                 <p className={`text-sm font-bold text-white leading-tight ${item.isKitchenReady ? 'line-through text-slate-400' : ''}`}>
@@ -232,7 +213,6 @@ const OrderCard = ({
                   {item.food?.name}
                 </p>
 
-                {/* 1-Tap Item Done Checkoff Button */}
                 {order.status === 'preparing' && !item.isKitchenReady && (
                   <button
                     type="button"
@@ -284,18 +264,29 @@ const OrderCard = ({
         )}
       </div>
 
-      {/* Action Buttons (Large Touch Targets for kitchen staff) */}
+      {/* Action Buttons: Accept -> Start -> Ready */}
       <div className="p-3 bg-slate-950/80 border-t border-slate-800/80 flex flex-col gap-2">
-        {order.status === 'pending' || order.status === 'confirmed' ? (
+        {(order.status === 'pending' || order.status === 'confirmed') ? (
           <div className="grid grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={() => onStart(order._id)}
-              className="col-span-2 py-3.5 bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-600 hover:to-amber-600 active:scale-95 text-slate-950 font-black rounded-2xl transition shadow-lg shadow-orange-500/20 text-sm flex items-center justify-center gap-1.5"
-            >
-              <span>🔥</span>
-              <span>Start Cooking</span>
-            </button>
+            {!isAccepted && order.status === 'pending' ? (
+              <button
+                type="button"
+                onClick={() => onAccept(order._id)}
+                className="col-span-2 py-3.5 bg-gradient-to-r from-blue-500 to-indigo-500 hover:from-blue-600 hover:to-indigo-600 active:scale-95 text-white font-black rounded-2xl transition shadow-lg text-sm flex items-center justify-center gap-1.5"
+              >
+                <span>📥</span>
+                <span>Accept Ticket</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onStart(order._id)}
+                className="col-span-2 py-3.5 bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-600 hover:to-amber-600 active:scale-95 text-slate-950 font-black rounded-2xl transition shadow-lg shadow-orange-500/20 text-sm flex items-center justify-center gap-1.5"
+              >
+                <span>🔥</span>
+                <span>Start Cooking</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onCancel(order._id)}
@@ -327,21 +318,15 @@ const OrderCard = ({
             </button>
           </div>
         ) : order.status === 'ready' ? (
-          <button
-            type="button"
-            onClick={() => onServed(order._id)}
-            className="w-full py-3.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-black rounded-2xl transition shadow-lg shadow-blue-500/20 text-sm active:scale-95 flex items-center justify-center gap-2"
-          >
-            <span>🍽️</span>
-            <span>Picked Up / Dispatched</span>
-          </button>
+          <div className="w-full py-3 bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-bold rounded-2xl text-xs text-center">
+            🔔 Ready — Waiter Notified for Pickup
+          </div>
         ) : null}
       </div>
     </motion.div>
   );
 };
 
-// ─── Main KDS Component ───────────────────────────────────────────────────────
 const KDS = () => {
   const [orders, setOrders] = useState<KDSOrder[]>([]);
   const [stats, setStats] = useState<KDSStats>({
@@ -368,29 +353,25 @@ const KDS = () => {
         audioCtx.current = new (window.AudioContext || (window as any).webkitAudioContext)();
       }
       const ctx = audioCtx.current;
-      if (ctx.state === 'suspended') {
-        ctx.resume();
-      }
+      if (ctx.state === 'suspended') ctx.resume();
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.type = 'sine';
-      osc.frequency.setValueAtTime(880, ctx.currentTime); // High A
-      osc.frequency.setValueAtTime(1174.66, ctx.currentTime + 0.15); // D
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
+      osc.frequency.setValueAtTime(1174.66, ctx.currentTime + 0.15);
       gain.gain.setValueAtTime(0.4, ctx.currentTime);
       gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.6);
       osc.start();
       osc.stop(ctx.currentTime + 0.6);
-    } catch (e) {
-      console.warn('Audio chime fallback:', e);
-    }
+    } catch {}
   }, [soundEnabled]);
 
   const fetchOrders = useCallback(async () => {
     try {
-      const res = await apiCall('/kds/orders');
-      const fetched: KDSOrder[] = res.data?.orders || [];
+      const res = await adminApi.get('/kds/orders');
+      const fetched: KDSOrder[] = res.data?.data?.orders || [];
       if (fetched.length > prevOrderCount.current && prevOrderCount.current > 0) {
         playChime();
         setNewOrderAlert(true);
@@ -399,7 +380,6 @@ const KDS = () => {
       prevOrderCount.current = fetched.length;
       setOrders(fetched);
     } catch {
-      // Keep displaying existing state gracefully
     } finally {
       setLoading(false);
     }
@@ -407,9 +387,9 @@ const KDS = () => {
 
   const fetchStats = useCallback(async () => {
     try {
-      const res = await apiCall('/kds/stats');
-      if (res.data?.stats) {
-        setStats(res.data.stats);
+      const res = await adminApi.get('/kds/stats');
+      if (res.data?.data?.stats) {
+        setStats(res.data.data.stats);
       }
     } catch {}
   }, []);
@@ -420,9 +400,30 @@ const KDS = () => {
     const interval = setInterval(() => {
       fetchOrders();
       fetchStats();
-    }, 10000);
-    return () => clearInterval(interval);
-  }, [fetchOrders, fetchStats]);
+    }, 15000);
+
+    const staffUserStr = localStorage.getItem('staffUser');
+    const branchId = staffUserStr ? JSON.parse(staffUserStr)?.branchId : undefined;
+    const socket = createStaffSocket(branchId, 'kitchen');
+    if (socket) {
+      socket.on('new_kitchen_order', () => {
+        playChime();
+        setNewOrderAlert(true);
+        setTimeout(() => setNewOrderAlert(false), 4000);
+        fetchOrders();
+        fetchStats();
+      });
+      socket.on('order_status_updated', () => {
+        fetchOrders();
+        fetchStats();
+      });
+    }
+
+    return () => {
+      clearInterval(interval);
+      socket?.disconnect();
+    };
+  }, [fetchOrders, fetchStats, playChime]);
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
@@ -432,33 +433,33 @@ const KDS = () => {
     }
   };
 
+  const handleAccept = async (id: string) => {
+    await adminApi.patch(`/kds/orders/${id}/accept`);
+    fetchOrders();
+    fetchStats();
+  };
+
   const handleStart = async (id: string) => {
-    await apiCall(`/kds/orders/${id}/start`, 'PATCH');
+    await adminApi.patch(`/kds/orders/${id}/start`);
     fetchOrders();
     fetchStats();
   };
 
   const handleReady = async (id: string) => {
-    await apiCall(`/kds/orders/${id}/ready`, 'PATCH');
-    fetchOrders();
-    fetchStats();
-  };
-
-  const handleServed = async (id: string) => {
-    await apiCall(`/kds/orders/${id}/served`, 'PATCH');
+    await adminApi.patch(`/kds/orders/${id}/ready`);
     fetchOrders();
     fetchStats();
   };
 
   const handleCancel = async (id: string) => {
     if (!confirm('Cancel this kitchen order ticket?')) return;
-    await apiCall(`/kds/orders/${id}/cancel`, 'PATCH', { reason: 'Cancelled from KDS station' });
+    await adminApi.patch(`/kds/orders/${id}/cancel`, { reason: 'Cancelled from KDS station' });
     fetchOrders();
     fetchStats();
   };
 
   const handleItemReady = async (id: string, idx: number) => {
-    await apiCall(`/kds/orders/${id}/items/${idx}/ready`, 'PATCH');
+    await adminApi.patch(`/kds/orders/${id}/items/${idx}/ready`);
     fetchOrders();
   };
 
@@ -479,10 +480,8 @@ const KDS = () => {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans select-none">
-      {/* Top Header Bar */}
       <header className="bg-slate-900 border-b border-slate-800 px-4 sm:px-6 py-3.5 sticky top-0 z-30 shadow-xl backdrop-blur-md">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          {/* Station Title */}
           <div className="flex items-center justify-between sm:justify-start gap-3">
             <div className="flex items-center gap-3">
               <div className="w-11 h-11 bg-gradient-to-tr from-orange-500 to-amber-500 rounded-2xl flex items-center justify-center text-2xl shadow-lg shadow-orange-500/20">
@@ -494,12 +493,11 @@ const KDS = () => {
                 </h1>
                 <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-2">
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping inline-block" />
-                  Live Order Dispatch &amp; Expediting
+                  Live Ticket Queue &amp; Preparation Control
                 </p>
               </div>
             </div>
 
-            {/* Mobile Sound & Fullscreen controls */}
             <div className="flex sm:hidden items-center gap-1.5">
               <button
                 type="button"
@@ -509,7 +507,6 @@ const KDS = () => {
                     ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
                     : 'bg-slate-800 border-slate-700 text-slate-500'
                 }`}
-                title={soundEnabled ? 'Mute Chime' : 'Enable Chime'}
               >
                 {soundEnabled ? '🔔' : '🔕'}
               </button>
@@ -517,18 +514,16 @@ const KDS = () => {
                 type="button"
                 onClick={toggleFullscreen}
                 className="p-2 rounded-xl text-xs font-bold bg-slate-800 border border-slate-700 text-slate-300"
-                title="Fullscreen Toggle"
               >
                 {isFullscreen ? '✕' : '⛶'}
               </button>
             </div>
           </div>
 
-          {/* Quick Stats Chips */}
-          <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0 scrollbar-none">
+          <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0">
             {[
               { label: 'Pending', count: stats.pending, color: 'border-amber-500/40 text-amber-300 bg-amber-500/10' },
-              { label: 'Confirmed', count: stats.confirmed, color: 'border-blue-500/40 text-blue-300 bg-blue-500/10' },
+              { label: 'Accepted', count: stats.confirmed, color: 'border-blue-500/40 text-blue-300 bg-blue-500/10' },
               { label: 'Cooking', count: stats.preparing, color: 'border-orange-500/40 text-orange-400 bg-orange-500/10' },
               { label: 'Ready', count: stats.ready, color: 'border-emerald-500/40 text-emerald-300 bg-emerald-500/10' },
             ].map((s) => (
@@ -542,7 +537,6 @@ const KDS = () => {
             ))}
           </div>
 
-          {/* Desktop Controls */}
           <div className="hidden sm:flex items-center gap-2">
             <button
               type="button"
@@ -576,13 +570,11 @@ const KDS = () => {
           </div>
         </div>
 
-        {/* Filter Navigation Bar (Mobilized Touch Bar) */}
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 mt-3 pt-3 border-t border-slate-800/80">
-          {/* Status Tabs */}
           <div className="grid grid-cols-3 sm:flex gap-1.5 bg-slate-950 p-1 rounded-2xl border border-slate-800">
             {[
-              { id: 'active', label: '🔥 Active Cooking', count: stats.pending + stats.confirmed + stats.preparing },
-              { id: 'ready', label: '✅ Ready to Serve', count: stats.ready },
+              { id: 'active', label: '🔥 Active Queue', count: stats.pending + stats.confirmed + stats.preparing },
+              { id: 'ready', label: '✅ Ready for Waiter', count: stats.ready },
               { id: 'all', label: '📋 All Tickets', count: orders.length },
             ].map((tab) => (
               <button
@@ -605,8 +597,7 @@ const KDS = () => {
             ))}
           </div>
 
-          {/* Station Filters Horizontal Scroll */}
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 scrollbar-none">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
             {stations.map((st) => (
               <button
                 key={st}
@@ -625,7 +616,6 @@ const KDS = () => {
         </div>
       </header>
 
-      {/* Real-time Order Alert Banner */}
       <AnimatePresence>
         {newOrderAlert && (
           <motion.div
@@ -635,12 +625,11 @@ const KDS = () => {
             className="bg-gradient-to-r from-orange-600 via-amber-600 to-orange-600 text-white font-extrabold text-sm py-2 px-4 text-center shadow-lg flex items-center justify-center gap-2 tracking-wider"
           >
             <span className="text-lg">🔔</span>
-            <span>NEW TICKET RECEIVED! KITCHEN EXPEDITE REQUIRED</span>
+            <span>NEW TICKET RECEIVED!</span>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Main Ticket Grid (Mobilized from 1 col on mobile to 4 cols on desktop) */}
       <main className="flex-1 p-4 sm:p-6 overflow-y-auto">
         {loading ? (
           <div className="flex flex-col items-center justify-center h-64 gap-4">
@@ -654,7 +643,7 @@ const KDS = () => {
             </div>
             <h2 className="text-xl font-bold text-white">Prep Line Is All Clear!</h2>
             <p className="text-xs text-slate-500 max-w-xs mt-1">
-              There are no pending tickets in {filterStation === 'all' ? 'any station' : filterStation}. New dining table &amp; delivery orders will appear instantly with real-time audio chime.
+              No pending tickets in {filterStation === 'all' ? 'any station' : filterStation}.
             </p>
           </div>
         ) : (
@@ -667,9 +656,9 @@ const KDS = () => {
                 <OrderCard
                   key={order._id}
                   order={order}
+                  onAccept={handleAccept}
                   onStart={handleStart}
                   onReady={handleReady}
-                  onServed={handleServed}
                   onCancel={handleCancel}
                   onItemReady={handleItemReady}
                 />

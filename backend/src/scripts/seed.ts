@@ -306,7 +306,13 @@ const seedDatabase = async () => {
         },
       ];
 
-      await Food.insertMany(sampleFoods);
+      await Food.insertMany(
+        sampleFoods.map((f) => ({
+          ...f,
+          organizationId: organization._id,
+          branchId: haramayaBranch._id,
+        }))
+      );
       console.log(`✅ ${sampleFoods.length} customized food items created`);
     }
 
