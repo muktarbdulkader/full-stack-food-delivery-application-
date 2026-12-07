@@ -5,14 +5,14 @@ import {
   getBranches,
   getBranchDashboardStats,
 } from '../controllers/organization.controller';
-import { protect, adminOnly } from '../middlewares/auth.middleware';
+import { protect, adminOnly, optionalProtect } from '../middlewares/auth.middleware';
+import { enforceTenantIsolation } from '../middlewares/tenant.middleware';
 
 const router = Router();
 
-router.get('/branches', getBranches);
-router.get('/profile', protect, getOrganizationProfile);
-router.post('/branches', protect, adminOnly, createBranch);
-router.get('/branches/:branchId/stats', protect, getBranchDashboardStats);
+router.get('/branches', optionalProtect, getBranches);
+router.get('/profile', protect, enforceTenantIsolation, getOrganizationProfile);
+router.post('/branches', protect, adminOnly, enforceTenantIsolation, createBranch);
+router.get('/branches/:branchId/stats', protect, enforceTenantIsolation, getBranchDashboardStats);
 
 export default router;
-

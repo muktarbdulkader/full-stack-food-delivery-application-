@@ -1,17 +1,32 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
+import mongoose from 'mongoose';
 import { Order } from '../models/Order.model';
 import { User } from '../models/User.model';
 import { Food } from '../models/Food.model';
-import { AuthRequest } from '../middlewares/auth.middleware';
+import { AuditLog } from '../models/AuditLog.model';
+import {
+  TenantScopedRequest,
+  assertTenantRecord,
+  getTenantFilter,
+} from '../middlewares/tenant.middleware';
+import { createError } from '../middlewares/error.middleware';
 
 export const getDashboardStats = async (
-  _req: Request,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
+
+    const tenantFilter = getTenantFilter(req, false);
+    const orgMatch: Record<string, any> = {};
+    if (tenantFilter.organizationId) {
+      orgMatch.organizationId = new mongoose.Types.ObjectId(
+        tenantFilter.organizationId.toString()
+      );
+    }
 
     const [
       totalOrders,
@@ -22,17 +37,17 @@ export const getDashboardStats = async (
       revenueResult,
       todayRevenueResult,
     ] = await Promise.all([
-      Order.countDocuments(),
-      User.countDocuments(),
-      Food.countDocuments(),
-      Order.countDocuments({ status: 'pending' }),
-      Order.countDocuments({ createdAt: { $gte: today } }),
+      Order.countDocuments(tenantFilter),
+      User.countDocuments({ ...tenantFilter, role: { $ne: 'guest' } }),
+      Food.countDocuments(tenantFilter),
+      Order.countDocuments({ ...tenantFilter, status: 'pending' }),
+      Order.countDocuments({ ...tenantFilter, createdAt: { $gte: today } }),
       Order.aggregate([
-        { $match: { status: { $ne: 'cancelled' } } },
+        { $match: { ...orgMatch, status: { $ne: 'cancelled' } } },
         { $group: { _id: null, total: { $sum: '$totalAmount' } } },
       ]),
       Order.aggregate([
-        { $match: { createdAt: { $gte: today }, status: { $ne: 'cancelled' } } },
+        { $match: { ...orgMatch, createdAt: { $gte: today }, status: { $ne: 'cancelled' } } },
         { $group: { _id: null, total: { $sum: '$totalAmount' } } },
       ]),
     ]);
@@ -58,12 +73,13 @@ export const getDashboardStats = async (
 };
 
 export const getAllUsers = async (
-  _req: Request,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const users = await User.find().select('-password').sort({ createdAt: -1 });
+    const filter = getTenantFilter(req, false);
+    const users = await User.find(filter).select('-password').sort({ createdAt: -1 });
 
     res.status(200).json({
       status: 'success',
@@ -76,7 +92,7 @@ export const getAllUsers = async (
 };
 
 export const getRevenueAnalytics = async (
-  _req: Request,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
@@ -84,9 +100,18 @@ export const getRevenueAnalytics = async (
     const last7Days = new Date();
     last7Days.setDate(last7Days.getDate() - 7);
 
+    const tenantFilter = getTenantFilter(req, false);
+    const orgMatch: Record<string, any> = {};
+    if (tenantFilter.organizationId) {
+      orgMatch.organizationId = new mongoose.Types.ObjectId(
+        tenantFilter.organizationId.toString()
+      );
+    }
+
     const dailyRevenue = await Order.aggregate([
       {
         $match: {
+          ...orgMatch,
           createdAt: { $gte: last7Days },
           status: { $ne: 'cancelled' },
         },
@@ -102,6 +127,7 @@ export const getRevenueAnalytics = async (
     ]);
 
     const ordersByStatus = await Order.aggregate([
+      { $match: orgMatch },
       {
         $group: {
           _id: '$status',
@@ -122,10 +148,8 @@ export const getRevenueAnalytics = async (
   }
 };
 
-
-// Confirm payment manually
 export const confirmPayment = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
@@ -135,16 +159,16 @@ export const confirmPayment = async (
 
     const order = await Order.findById(orderId);
     if (!order) {
-      res.status(404).json({ status: 'error', message: 'Order not found' });
-      return;
+      throw createError('Order not found', 404);
     }
+
+    assertTenantRecord(req, order.organizationId, 'Order');
 
     order.payment.status = 'paid';
     order.payment.paidAt = new Date();
     order.payment.transactionId = transactionId || `MANUAL-${Date.now()}`;
     order.payment.confirmedBy = req.user?._id;
 
-    // Add to status history
     if (!order.statusHistory) order.statusHistory = [];
     order.statusHistory.push({
       status: 'payment_confirmed',
@@ -153,6 +177,18 @@ export const confirmPayment = async (
     });
 
     await order.save();
+
+    await AuditLog.create({
+      userId: req.user?._id,
+      userName: req.user?.name,
+      userRole: req.user?.role,
+      organizationId: order.organizationId,
+      branchId: order.branchId,
+      action: 'PAYMENT_CONFIRMED_MANUAL',
+      entityType: 'Order',
+      entityId: order._id.toString(),
+      details: { amount: order.totalAmount, transactionId: order.payment.transactionId },
+    });
 
     res.status(200).json({
       status: 'success',
@@ -164,9 +200,8 @@ export const confirmPayment = async (
   }
 };
 
-// Assign delivery driver
 export const assignDriver = async (
-  req: Request,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
@@ -176,9 +211,10 @@ export const assignDriver = async (
 
     const order = await Order.findById(orderId);
     if (!order) {
-      res.status(404).json({ status: 'error', message: 'Order not found' });
-      return;
+      throw createError('Order not found', 404);
     }
+
+    assertTenantRecord(req, order.organizationId, 'Order');
 
     const estimatedArrival = new Date();
     estimatedArrival.setMinutes(estimatedArrival.getMinutes() + (estimatedMinutes || 30));
@@ -192,7 +228,6 @@ export const assignDriver = async (
     order.status = 'out_for_delivery';
     order.estimatedDelivery = estimatedArrival;
 
-    // Add to status history
     if (!order.statusHistory) order.statusHistory = [];
     order.statusHistory.push({
       status: 'out_for_delivery',
@@ -212,9 +247,8 @@ export const assignDriver = async (
   }
 };
 
-// Get order with full details for delivery
 export const getOrderDetails = async (
-  req: Request,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
@@ -226,9 +260,10 @@ export const getOrderDetails = async (
       .populate('user', 'name email phone');
 
     if (!order) {
-      res.status(404).json({ status: 'error', message: 'Order not found' });
-      return;
+      throw createError('Order not found', 404);
     }
+
+    assertTenantRecord(req, order.organizationId, 'Order');
 
     res.status(200).json({
       status: 'success',

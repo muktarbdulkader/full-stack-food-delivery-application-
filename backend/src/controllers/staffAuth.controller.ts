@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { User, IUser, UserRole } from '../models/User.model';
+import { Admin } from '../models/Admin.model';
 import { StaffInvitation } from '../models/StaffInvitation.model';
 import { StaffRegistrationRequest } from '../models/StaffRegistrationRequest.model';
 import { StaffSession } from '../models/StaffSession.model';
@@ -10,10 +11,12 @@ import { Branch } from '../models/Branch.model';
 import { RestaurantTable } from '../models/RestaurantTable.model';
 import { Account } from '../models/Account.model';
 import { hashPassword, comparePassword } from '../utils/hash';
-import { generateToken } from '../utils/jwt';
+import { generateStaffAccessToken } from '../utils/jwt';
 import { createError } from '../middlewares/error.middleware';
 import { AuthRequest } from '../middlewares/auth.middleware';
 import { generateSecureQRToken, generateTableQRCodeDataUrl } from '../services/qr.service';
+import { sendEmail } from '../utils/email';
+import { env } from '../config/env';
 
 // Allowed staff roles
 const STAFF_ROLES: UserRole[] = [
@@ -29,11 +32,11 @@ const STAFF_ROLES: UserRole[] = [
   'restaurant_admin',
   'accountant',
   'hr_manager',
+  'storekeeper',
   'admin',
   'super_admin',
 ];
 
-// Helper to determine destination portal based on role
 export const getPortalForRole = (role: string): string => {
   switch (role) {
     case 'cashier':
@@ -51,14 +54,88 @@ export const getPortalForRole = (role: string): string => {
     case 'super_admin':
     case 'restaurant_admin':
     case 'branch_manager':
+    case 'accountant':
+    case 'inventory_manager':
+    case 'hr_manager':
       return '/admin';
     default:
       return '/cashier';
   }
 };
 
+export interface WorkspaceOption {
+  id: string;
+  label: string;
+  path: string;
+  icon: string;
+  desc: string;
+}
+
+export const getWorkspacesForUser = (user: IUser): WorkspaceOption[] => {
+  const effectiveRoles = Array.from(new Set([user.role, ...(user.roles || [])]));
+  const isOwnerOrAdmin = effectiveRoles.some((r) =>
+    ['super_admin', 'business_owner', 'restaurant_admin', 'branch_manager', 'admin'].includes(r)
+  );
+
+  const all: Record<string, WorkspaceOption> = {
+    admin: {
+      id: 'admin',
+      label: 'Restaurant Administration',
+      path: '/admin',
+      icon: '🏢',
+      desc: 'Organization, branches, staff, menu, tables & financial ledger',
+    },
+    waiter: {
+      id: 'waiter',
+      label: 'Waiter Station',
+      path: '/waiter',
+      icon: '🛎️',
+      desc: 'Table occupancy, QR orders, food ordering & service requests',
+    },
+    cashier: {
+      id: 'cashier',
+      label: 'Cashier Desk',
+      path: '/cashier',
+      icon: '💰',
+      desc: 'Cash register sessions, unpaid bills, payments & receipts',
+    },
+    kds: {
+      id: 'kds',
+      label: 'Kitchen Display System (KDS)',
+      path: '/kds',
+      icon: '🍳',
+      desc: 'Live kitchen tickets, item preparation & ready alerts',
+    },
+    delivery: {
+      id: 'delivery',
+      label: 'Delivery & Dispatch',
+      path: '/delivery',
+      icon: '🛵',
+      desc: 'Dispatcher queue, driver assignments & delivery transit',
+    },
+  };
+
+  if (isOwnerOrAdmin) {
+    return [all.admin, all.waiter, all.cashier, all.kds, all.delivery];
+  }
+
+  const paths = new Set<string>();
+  const workspaces: WorkspaceOption[] = [];
+
+  for (const r of effectiveRoles) {
+    const portal = getPortalForRole(r);
+    const key = portal.replace('/', '');
+    if (all[key] && !paths.has(portal)) {
+      paths.add(portal);
+      workspaces.push(all[key]);
+    }
+  }
+
+  return workspaces;
+};
+
 /**
- * Staff Login with lockout protection & session tracking
+ * Staff Login with lockout protection, multi-role workspace resolution & bound session tracking
  */
 export const staffLogin = async (
   req: Request,
@@ -71,17 +148,17 @@ export const staffLogin = async (
       throw createError('Email and password are required', 400);
     }
 
-    const user = await User.findOne({ email: email.toLowerCase().trim() });
+    const cleanEmail = email.toLowerCase().trim();
+    const user = await User.findOne({ email: cleanEmail });
     if (!user) {
       throw createError('Invalid staff credentials', 401);
     }
 
-    // Role check - must be a staff or admin role
-    if (!STAFF_ROLES.includes(user.role)) {
+    const effectiveRoles = Array.from(new Set([user.role, ...(user.roles || [])]));
+    if (!effectiveRoles.some((r) => STAFF_ROLES.includes(r as UserRole))) {
       throw createError('Access denied: not an authorized staff account', 403);
     }
 
-    // Check account lockout
     if (user.lockUntil && user.lockUntil > new Date()) {
       const waitMinutes = Math.ceil((user.lockUntil.getTime() - Date.now()) / 60000);
       throw createError(
@@ -90,7 +167,6 @@ export const staffLogin = async (
       );
     }
 
-    // Check account status
     if (user.registrationStatus === 'suspended' || user.isActive === false) {
       throw createError('Your staff account is suspended. Contact administration.', 403);
     }
@@ -101,40 +177,42 @@ export const staffLogin = async (
       throw createError('Your staff account registration was rejected.', 403);
     }
 
-    // Verify password
     const isMatch = await comparePassword(password, user.password);
     if (!isMatch) {
-      // Increment failed attempts
       user.loginAttempts = (user.loginAttempts || 0) + 1;
       if (user.loginAttempts >= 5) {
-        user.lockUntil = new Date(Date.now() + 15 * 60 * 1000); // 15 mins lock
+        user.lockUntil = new Date(Date.now() + 15 * 60 * 1000);
       }
       await user.save();
       throw createError('Invalid staff credentials', 401);
     }
 
-    // Successful login: reset attempts
     user.loginAttempts = 0;
     user.lockUntil = undefined;
     user.lastLoginAt = new Date();
     await user.save();
 
-    // Generate tokens
-    const token = generateToken({ userId: user._id.toString(), role: user.role });
     const rawRefreshToken = crypto.randomBytes(40).toString('hex');
     const hashedRefresh = crypto.createHash('sha256').update(rawRefreshToken).digest('hex');
 
-    // Create session record
-    await StaffSession.create({
+    const session = await StaffSession.create({
       userId: user._id,
       refreshToken: hashedRefresh,
       deviceInfo: req.headers['user-agent'] || 'unknown',
       ipAddress: req.ip || req.socket.remoteAddress,
-      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), // 7 days
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
       isActive: true,
     });
 
-    // Record Audit Log
+    const token = generateStaffAccessToken({
+      userId: user._id.toString(),
+      role: user.role,
+      roles: effectiveRoles,
+      organizationId: user.organizationId?.toString(),
+      branchId: user.branchId?.toString(),
+      sessionId: session._id.toString(),
+    });
+
     await AuditLog.create({
       userId: user._id,
       userName: user.name,
@@ -145,8 +223,10 @@ export const staffLogin = async (
       branchId: user.branchId,
       organizationId: user.organizationId,
       ipAddress: req.ip,
-      details: { role: user.role, portal: getPortalForRole(user.role) },
+      details: { role: user.role, roles: effectiveRoles, portal: getPortalForRole(user.role) },
     });
+
+    const workspaces = getWorkspacesForUser(user);
 
     res.json({
       success: true,
@@ -158,11 +238,13 @@ export const staffLogin = async (
         name: user.name,
         email: user.email,
         role: user.role,
+        roles: effectiveRoles,
         branchId: user.branchId,
         organizationId: user.organizationId,
         permissions: user.permissions || [],
         assignedBranches: user.assignedBranches || [],
         portal: getPortalForRole(user.role),
+        workspaces,
       },
     });
   } catch (error) {
@@ -171,7 +253,8 @@ export const staffLogin = async (
 };
 
 /**
- * Submit Staff Self-Registration Request
+ * Submit Staff Self-Registration Request (Join Existing Restaurant)
+ * Always resolves and locks organizationId from verified Branch/Organization.
  */
 export const submitRegistrationRequest = async (
   req: Request,
@@ -179,48 +262,98 @@ export const submitRegistrationRequest = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { name, email, phone, requestedRole, requestedBranchId, password } = req.body;
+    const {
+      name,
+      email,
+      phone,
+      requestedRole,
+      requestedBranchId,
+      organizationId,
+      password,
+    } = req.body;
 
     if (!name || !email || !password || !requestedRole) {
       throw createError('Name, email, password and requested role are required', 400);
     }
 
+    if (password.length < 6) {
+      throw createError('Password must be at least 6 characters', 400);
+    }
+
     // Disallow self-requesting administrative privileges
-    if (['admin', 'super_admin', 'business_owner'].includes(requestedRole)) {
+    if (
+      ['admin', 'super_admin', 'business_owner', 'restaurant_admin', 'business_owner_pending'].includes(
+        requestedRole
+      )
+    ) {
       throw createError('Administrative roles cannot be self-requested', 400);
     }
 
-    // Check if user already exists in active Users
-    const existingUser = await User.findOne({ email: email.toLowerCase().trim() });
+    const cleanEmail = email.toLowerCase().trim();
+
+    const existingUser = await User.findOne({ email: cleanEmail });
     if (existingUser) {
       throw createError('An account with this email already exists', 400);
     }
 
-    // Check if pending request already exists
     const existingRequest = await StaffRegistrationRequest.findOne({
-      email: email.toLowerCase().trim(),
+      email: cleanEmail,
       status: 'pending',
     });
     if (existingRequest) {
       throw createError('A registration request for this email is already awaiting approval', 400);
     }
 
+    // Resolve and validate organizationId & branchId strictly on backend
+    let resolvedOrgId: any = undefined;
+    let resolvedBranchId: any = undefined;
+
+    if (requestedBranchId) {
+      const branch = await Branch.findOne({ _id: requestedBranchId, isActive: true });
+      if (!branch) {
+        throw createError('Selected restaurant branch not found or inactive', 404);
+      }
+      if (organizationId && branch.organizationId.toString() !== organizationId.toString()) {
+        throw createError('Selected branch does not belong to the chosen restaurant organization', 400);
+      }
+      resolvedBranchId = branch._id;
+      resolvedOrgId = branch.organizationId;
+    } else if (organizationId) {
+      const org = await Organization.findOne({ _id: organizationId, isActive: true });
+      if (!org) {
+        throw createError('Selected restaurant organization not found or inactive', 404);
+      }
+      resolvedOrgId = org._id;
+      const defaultBranch = await Branch.findOne({ organizationId: org._id, isActive: true }).sort({
+        isMainBranch: -1,
+      });
+      if (defaultBranch) {
+        resolvedBranchId = defaultBranch._id;
+      }
+    } else {
+      throw createError('Please select a restaurant organization and branch to join', 400);
+    }
+
     const hashedPassword = await hashPassword(password);
 
     const request = await StaffRegistrationRequest.create({
       name: name.trim(),
-      email: email.toLowerCase().trim(),
+      email: cleanEmail,
       phone: phone?.trim(),
       hashedPassword,
       requestedRole,
-      requestedBranchId,
+      requestedBranchId: resolvedBranchId,
+      organizationId: resolvedOrgId,
       status: 'pending',
     });
 
     res.status(201).json({
       success: true,
-      message: 'Registration request submitted successfully. It will be reviewed by an administrator.',
+      message:
+        'Registration request submitted successfully. An administrator of the selected restaurant must approve your account.',
       requestId: request._id,
+      organizationId: resolvedOrgId,
+      branchId: resolvedBranchId,
     });
   } catch (error) {
     next(error);
@@ -228,8 +361,9 @@ export const submitRegistrationRequest = async (
 };
 
 /**
- * Register New Restaurant Organization (Owner Registration)
- * Creates new Organization, primary Branch, Owner User, default Tables & Chart of Accounts
+ * Step 1 of Owner Registration:
+ * Validates details and sends email verification token & 6-digit OTP.
+ * Does NOT create Organization or Owner account until email verification succeeds.
  */
 export const registerRestaurantOwner = async (
   req: Request,
@@ -243,13 +377,16 @@ export const registerRestaurantOwner = async (
       password,
       restaurantName,
       phone,
+      contactPhone,
       businessType = 'restaurant',
       city = 'Addis Ababa',
       country = 'Ethiopia',
       street,
       currency = 'ETB',
+      taxIdentificationNumber = '',
     } = req.body;
 
+    const cleanPhone = (phone || contactPhone || '').trim();
     if (!ownerName || !email || !password || !restaurantName) {
       throw createError('Owner name, email, password, and restaurant name are required', 400);
     }
@@ -260,11 +397,135 @@ export const registerRestaurantOwner = async (
 
     const cleanEmail = email.toLowerCase().trim();
 
-    // Check if user already exists
-    const existingUser = await User.findOne({ email: cleanEmail });
-    if (existingUser) {
-      throw createError('An account with this email already exists', 400);
+    const [existingUser, existingAdmin] = await Promise.all([
+      User.findOne({ email: cleanEmail }),
+      Admin.findOne({ email: cleanEmail }),
+    ]);
+    if (existingUser || existingAdmin) {
+      throw createError('An account with this email already exists', 409);
     }
+
+    // Replace any unverified pending owner registration for this same email
+    await StaffRegistrationRequest.deleteMany({
+      email: cleanEmail,
+      requestedRole: 'business_owner_pending',
+      status: 'pending',
+    });
+
+    const hashedPassword = await hashPassword(password);
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const verificationTokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+
+    const otpCode = String(crypto.randomInt(100000, 999999));
+    const verificationCodeHash = crypto.createHash('sha256').update(otpCode).digest('hex');
+    const verificationExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24h
+
+    await StaffRegistrationRequest.create({
+      name: ownerName.trim(),
+      email: cleanEmail,
+      phone: cleanPhone || '+251 911 000 000',
+      hashedPassword,
+      requestedRole: 'business_owner_pending',
+      status: 'pending',
+      verificationTokenHash,
+      verificationCodeHash,
+      verificationExpiresAt,
+      organizationPayload: {
+        restaurantName: restaurantName.trim(),
+        businessType,
+        city,
+        country,
+        street: street || 'Central District',
+        currency,
+        taxIdentificationNumber,
+        phone: cleanPhone || '+251 911 000 000',
+      },
+    });
+
+    const verifyUrl = `${env.frontendUrl}/restaurant/register?token=${rawToken}&email=${encodeURIComponent(
+      cleanEmail
+    )}`;
+
+    await sendEmail(
+      cleanEmail,
+      'Verify Your Email — FoodHub Restaurant ERP',
+      `<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+        <h2>Welcome to FoodHub ERP, ${ownerName.trim()}!</h2>
+        <p>Please verify your email address to provision <strong>${restaurantName.trim()}</strong>.</p>
+        <p style="font-size: 24px; font-weight: bold; letter-spacing: 4px; color: #10b981;">${otpCode}</p>
+        <p>Or verify directly via link: <a href="${verifyUrl}">Verify Email & Launch ERP</a></p>
+        <p>This code expires in 24 hours.</p>
+      </div>`
+    );
+
+    const isNonProd = env.nodeEnv !== 'production';
+
+    res.status(201).json({
+      success: true,
+      requiresEmailVerification: true,
+      email: cleanEmail,
+      message: 'Verification code sent to your email. Please verify to complete restaurant setup.',
+      ...(isNonProd
+        ? {
+            devVerificationToken: rawToken,
+            devVerificationCode: otpCode,
+          }
+        : {}),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Step 2 of Owner Registration:
+ * Verifies owner email via OTP code or token, then atomically creates
+ * Organization, first Branch, Owner User (business_owner), Tables, Chart of Accounts & Audit Log.
+ */
+export const verifyOwnerEmail = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const { email, code, token } = req.body;
+
+    if (!token && (!email || !code)) {
+      throw createError('Verification code and email (or verification token) are required', 400);
+    }
+
+    let pending: any = null;
+    if (token) {
+      const tokenHash = crypto.createHash('sha256').update(String(token).trim()).digest('hex');
+      pending = await StaffRegistrationRequest.findOne({
+        requestedRole: 'business_owner_pending',
+        status: 'pending',
+        verificationTokenHash: tokenHash,
+        verificationExpiresAt: { $gt: new Date() },
+      });
+    } else {
+      const cleanEmail = String(email).toLowerCase().trim();
+      const codeHash = crypto.createHash('sha256').update(String(code).trim()).digest('hex');
+      pending = await StaffRegistrationRequest.findOne({
+        email: cleanEmail,
+        requestedRole: 'business_owner_pending',
+        status: 'pending',
+        verificationCodeHash: codeHash,
+        verificationExpiresAt: { $gt: new Date() },
+      });
+    }
+
+    if (!pending) {
+      throw createError('Invalid or expired email verification code/token', 400);
+    }
+
+    const existingUser = await User.findOne({ email: pending.email });
+    if (existingUser) {
+      throw createError('An account with this email already exists', 409);
+    }
+
+    const payload = pending.organizationPayload || {};
+    const restaurantName = payload.restaurantName || 'My Restaurant';
 
     // Generate unique slug
     let baseSlug = restaurantName
@@ -281,20 +542,21 @@ export const registerRestaurantOwner = async (
 
     // 1. Create Organization
     const organization = await Organization.create({
-      name: restaurantName.trim(),
+      name: restaurantName,
       slug,
-      businessType,
-      contactEmail: cleanEmail,
-      contactPhone: phone || '+251 911 000 000',
+      businessType: payload.businessType || 'restaurant',
+      contactEmail: pending.email,
+      contactPhone: payload.phone || pending.phone || '+251 911 000 000',
+      taxIdentificationNumber: payload.taxIdentificationNumber || '',
       address: {
-        street: street || 'Central District',
-        city: city || 'Addis Ababa',
-        country: country || 'Ethiopia',
+        street: payload.street || 'Central District',
+        city: payload.city || 'Addis Ababa',
+        country: payload.country || 'Ethiopia',
       },
       settings: {
         taxRate: 0.15,
         serviceChargeRate: 0.05,
-        currency: currency || 'ETB',
+        currency: payload.currency || 'ETB',
         allowGuestOrdering: true,
         autoAcceptOrders: true,
         kdsEnabled: true,
@@ -302,18 +564,18 @@ export const registerRestaurantOwner = async (
       isActive: true,
     });
 
-    // 2. Create Default Primary Branch
+    // 2. Create First Branch
     const branchCode = `${baseSlug.substring(0, 3).toUpperCase()}-01`;
     const branch = await Branch.create({
       organizationId: organization._id,
       name: 'Main Branch',
       code: branchCode,
-      phone: phone || '+251 911 000 000',
-      email: cleanEmail,
+      phone: payload.phone || pending.phone || '+251 911 000 000',
+      email: pending.email,
       address: {
-        street: street || 'Main Boulevard',
-        city: city || 'Addis Ababa',
-        country: country || 'Ethiopia',
+        street: payload.street || 'Main Boulevard',
+        city: payload.city || 'Addis Ababa',
+        country: payload.country || 'Ethiopia',
       },
       operatingHours: {
         openTime: '07:00',
@@ -325,29 +587,28 @@ export const registerRestaurantOwner = async (
       isActive: true,
     });
 
-    // 3. Create Owner User
-    const hashedPassword = await hashPassword(password);
+    // 3. Create Owner User (OWNER role = business_owner)
     const ownerUser = await User.create({
-      name: ownerName.trim(),
-      email: cleanEmail,
-      password: hashedPassword,
+      name: pending.name,
+      email: pending.email,
+      password: pending.hashedPassword,
       role: 'business_owner',
+      roles: ['business_owner'],
       organizationId: organization._id,
       branchId: branch._id,
       assignedBranches: [branch._id],
       permissions: ['all'],
-      phone: phone || '',
+      phone: pending.phone || '',
       registrationStatus: 'active',
       employmentStatus: 'active',
       isActive: true,
       emailVerified: true,
     });
 
-    // Update branch manager
     branch.managerId = ownerUser._id;
     await branch.save();
 
-    // 4. Create Initial Dine-in Tables (Tables 01-05) with QR codes
+    // 4. Create Initial Tables (01-05) with QR tokens
     const tableConfigs = [
       { number: '01', name: 'Table 01 - Main Hall', area: 'Main Dining Hall', cap: 4 },
       { number: '02', name: 'Table 02 - Intimate Booth', area: 'Main Dining Hall', cap: 2 },
@@ -373,12 +634,12 @@ export const registerRestaurantOwner = async (
       });
     }
 
-    // 5. Initialize Chart of Accounts for ERP Accounting
+    // 5. Initialize Chart of Accounts
     const defaultAccounts = [
-      { code: '1010', name: 'Cash on Hand', category: 'asset' as const, balance: 10000 },
-      { code: '1020', name: 'Bank & Mobile Money (Telebirr/CBE)', category: 'asset' as const, balance: 50000 },
-      { code: '1030', name: 'Raw Material Inventory Asset', category: 'asset' as const, balance: 25000 },
-      { code: '2010', name: 'Accounts Payable (Vendors)', category: 'liability' as const, balance: 5000 },
+      { code: '1010', name: 'Cash on Hand', category: 'asset' as const, balance: 0 },
+      { code: '1020', name: 'Bank & Mobile Money (Telebirr/CBE)', category: 'asset' as const, balance: 0 },
+      { code: '1030', name: 'Raw Material Inventory Asset', category: 'asset' as const, balance: 0 },
+      { code: '2010', name: 'Accounts Payable (Vendors)', category: 'liability' as const, balance: 0 },
       { code: '4010', name: 'Food & Beverage Dine-In Revenue', category: 'revenue' as const, balance: 0 },
       { code: '5010', name: 'Cost of Goods Sold (Ingredients)', category: 'expense' as const, balance: 0 },
       { code: '5020', name: 'Staff Salaries & Wages', category: 'expense' as const, balance: 0 },
@@ -388,11 +649,21 @@ export const registerRestaurantOwner = async (
         ...acc,
         organizationId: organization._id,
         branchId: branch._id,
+        currency: organization.settings.currency,
         isSystemAccount: true,
       });
     }
 
-    // 6. Record Audit Log
+    // Mark pending verification record approved
+    pending.status = 'approved';
+    pending.organizationId = organization._id;
+    pending.requestedBranchId = branch._id;
+    pending.reviewedAt = new Date();
+    pending.verificationTokenHash = undefined;
+    pending.verificationCodeHash = undefined;
+    await pending.save();
+
+    // 6. Audit Log
     await AuditLog.create({
       userId: ownerUser._id,
       userName: ownerUser.name,
@@ -407,15 +678,15 @@ export const registerRestaurantOwner = async (
         organizationName: organization.name,
         slug: organization.slug,
         primaryBranch: branch.name,
+        emailVerified: true,
       },
     });
 
-    // 7. Generate Token
-    const token = generateToken({ userId: ownerUser._id.toString(), role: ownerUser.role });
+    // 7. Create bound session & access token
     const rawRefreshToken = crypto.randomBytes(40).toString('hex');
     const hashedRefresh = crypto.createHash('sha256').update(rawRefreshToken).digest('hex');
 
-    await StaffSession.create({
+    const session = await StaffSession.create({
       userId: ownerUser._id,
       refreshToken: hashedRefresh,
       deviceInfo: req.headers['user-agent'] || 'unknown',
@@ -424,32 +695,92 @@ export const registerRestaurantOwner = async (
       isActive: true,
     });
 
+    const authToken = generateStaffAccessToken({
+      userId: ownerUser._id.toString(),
+      role: ownerUser.role,
+      roles: ownerUser.roles,
+      organizationId: organization._id.toString(),
+      branchId: branch._id.toString(),
+      sessionId: session._id.toString(),
+    });
+
     res.status(201).json({
       success: true,
-      message: `🎉 Welcome to FoodHub ERP! Restaurant '${organization.name}' has been created successfully.`,
-      token,
+      message: `Email verified! Restaurant '${organization.name}' has been provisioned.`,
+      token: authToken,
       refreshToken: rawRefreshToken,
       user: {
         _id: ownerUser._id,
         name: ownerUser.name,
         email: ownerUser.email,
         role: ownerUser.role,
+        roles: ownerUser.roles,
         organizationId: organization._id,
         branchId: branch._id,
         assignedBranches: [branch._id],
         permissions: ['all'],
         portal: '/admin',
+        workspaces: getWorkspacesForUser(ownerUser),
       },
       organization: {
         _id: organization._id,
         name: organization.name,
         slug: organization.slug,
+        settings: organization.settings,
       },
       branch: {
         _id: branch._id,
         name: branch.name,
         code: branch.code,
       },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Resend owner verification OTP/link
+ */
+export const resendOwnerVerification = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const { email } = req.body;
+    if (!email) throw createError('Email is required', 400);
+
+    const cleanEmail = email.toLowerCase().trim();
+    const pending = await StaffRegistrationRequest.findOne({
+      email: cleanEmail,
+      requestedRole: 'business_owner_pending',
+      status: 'pending',
+    });
+
+    if (!pending) {
+      throw createError('No pending restaurant registration found for this email', 404);
+    }
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const otpCode = String(crypto.randomInt(100000, 999999));
+
+    pending.verificationTokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    pending.verificationCodeHash = crypto.createHash('sha256').update(otpCode).digest('hex');
+    pending.verificationExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    await pending.save();
+
+    await sendEmail(
+      cleanEmail,
+      'New Verification Code — FoodHub Restaurant ERP',
+      `<p>Your new verification code is: <strong>${otpCode}</strong></p>`
+    );
+
+    const isNonProd = env.nodeEnv !== 'production';
+    res.json({
+      success: true,
+      message: 'A new verification code has been sent.',
+      ...(isNonProd ? { devVerificationToken: rawToken, devVerificationCode: otpCode } : {}),
     });
   } catch (error) {
     next(error);
@@ -503,7 +834,10 @@ export const acceptInvitation = async (
       throw createError('Token and password are required', 400);
     }
 
-    // Hash token to look up invitation
+    if (password.length < 6) {
+      throw createError('Password must be at least 6 characters', 400);
+    }
+
     const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
 
     const invitation = await StaffInvitation.findOne({
@@ -517,14 +851,14 @@ export const acceptInvitation = async (
     }
 
     const hashedPassword = await hashPassword(password);
-
-    // Check if user exists or create new
     let user = await User.findOne({ email: invitation.invitedEmail });
 
     if (user) {
       user.password = hashedPassword;
       user.role = invitation.role as UserRole;
+      user.roles = [invitation.role as UserRole];
       user.branchId = invitation.branchId;
+      user.assignedBranches = invitation.branchId ? [invitation.branchId] : [];
       user.organizationId = invitation.organizationId;
       user.permissions = invitation.permissions;
       user.registrationStatus = 'active';
@@ -534,7 +868,6 @@ export const acceptInvitation = async (
       if (phone) user.phone = phone;
       await user.save();
     } else {
-      // Generate employee ID e.g. EMP-1002
       const empCount = await User.countDocuments();
       const employeeId = `EMP-${1000 + empCount + 1}`;
 
@@ -543,7 +876,9 @@ export const acceptInvitation = async (
         email: invitation.invitedEmail,
         password: hashedPassword,
         role: invitation.role,
+        roles: [invitation.role as UserRole],
         branchId: invitation.branchId,
+        assignedBranches: invitation.branchId ? [invitation.branchId] : [],
         organizationId: invitation.organizationId,
         permissions: invitation.permissions,
         employeeId,
@@ -555,7 +890,6 @@ export const acceptInvitation = async (
       });
     }
 
-    // Mark invitation as accepted
     invitation.status = 'accepted';
     invitation.usedAt = new Date();
     await invitation.save();
@@ -572,20 +906,45 @@ export const acceptInvitation = async (
       details: { role: user.role },
     });
 
-    const authToken = generateToken({ userId: user._id.toString(), role: user.role });
+    const rawRefreshToken = crypto.randomBytes(40).toString('hex');
+    const hashedRefresh = crypto.createHash('sha256').update(rawRefreshToken).digest('hex');
+
+    const session = await StaffSession.create({
+      userId: user._id,
+      refreshToken: hashedRefresh,
+      deviceInfo: req.headers['user-agent'] || 'unknown',
+      ipAddress: req.ip || req.socket.remoteAddress,
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      isActive: true,
+    });
+
+    const authToken = generateStaffAccessToken({
+      userId: user._id.toString(),
+      role: user.role,
+      roles: user.roles,
+      organizationId: user.organizationId?.toString(),
+      branchId: user.branchId?.toString(),
+      sessionId: session._id.toString(),
+    });
 
     res.json({
       success: true,
       message: 'Account activated successfully. Welcome to FoodHub Staff!',
       token: authToken,
+      refreshToken: rawRefreshToken,
       user: {
         _id: user._id,
         employeeId: user.employeeId,
         name: user.name,
         email: user.email,
         role: user.role,
+        roles: user.roles,
+        organizationId: user.organizationId,
         branchId: user.branchId,
+        assignedBranches: user.assignedBranches,
+        permissions: user.permissions,
         portal: getPortalForRole(user.role),
+        workspaces: getWorkspacesForUser(user),
       },
     });
   } catch (error) {
@@ -594,7 +953,7 @@ export const acceptInvitation = async (
 };
 
 /**
- * Staff Logout - Revoke Session
+ * Staff Logout - Revoke Session (via refreshToken or bound sessionId)
  */
 export const staffLogout = async (
   req: AuthRequest,
@@ -610,12 +969,20 @@ export const staffLogout = async (
         { isActive: false, revokedAt: new Date() }
       );
     }
+    if (req.sessionId) {
+      await StaffSession.updateOne(
+        { _id: req.sessionId },
+        { isActive: false, revokedAt: new Date() }
+      );
+    }
 
     if (req.user) {
       await AuditLog.create({
         userId: req.user._id,
         userName: req.user.name,
         userRole: req.user.role,
+        organizationId: req.user.organizationId,
+        branchId: req.user.branchId,
         action: 'STAFF_LOGOUT',
         entityType: 'User',
         entityId: req.user._id.toString(),
@@ -629,7 +996,7 @@ export const staffLogout = async (
 };
 
 /**
- * Refresh Access Token
+ * Refresh Access Token with Refresh Token Rotation
  */
 export const refreshAccessToken = async (
   req: Request,
@@ -654,15 +1021,33 @@ export const refreshAccessToken = async (
     }
 
     const user = session.userId as any as IUser;
-    if (!user.isActive || user.registrationStatus === 'suspended') {
+    if (!user.isActive || user.registrationStatus === 'suspended' || user.registrationStatus === 'rejected') {
+      session.isActive = false;
+      session.revokedAt = new Date();
+      await session.save();
       throw createError('Staff account has been suspended', 403);
     }
 
-    const token = generateToken({ userId: user._id.toString(), role: user.role });
+    // Rotate refresh token
+    const newRawRefresh = crypto.randomBytes(40).toString('hex');
+    session.refreshToken = crypto.createHash('sha256').update(newRawRefresh).digest('hex');
+    session.expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    await session.save();
+
+    const effectiveRoles = Array.from(new Set([user.role, ...(user.roles || [])]));
+    const token = generateStaffAccessToken({
+      userId: user._id.toString(),
+      role: user.role,
+      roles: effectiveRoles,
+      organizationId: user.organizationId?.toString(),
+      branchId: user.branchId?.toString(),
+      sessionId: session._id.toString(),
+    });
 
     res.json({
       success: true,
       token,
+      refreshToken: newRawRefresh,
     });
   } catch (error) {
     next(error);
@@ -670,7 +1055,127 @@ export const refreshAccessToken = async (
 };
 
 /**
- * Get current staff profile & roles
+ * Request Password Reset
+ */
+export const forgotPassword = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const { email } = req.body;
+    if (!email) throw createError('Email is required', 400);
+
+    const cleanEmail = email.toLowerCase().trim();
+    const user = await User.findOne({ email: cleanEmail });
+
+    // Always respond cleanly to avoid email enumeration in production
+    if (!user) {
+      res.json({
+        success: true,
+        message: 'If an account exists for that email, a password reset link has been sent.',
+      });
+      return;
+    }
+
+    const rawResetToken = crypto.randomBytes(32).toString('hex');
+    user.passwordResetToken = crypto.createHash('sha256').update(rawResetToken).digest('hex');
+    user.passwordResetExpiry = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+    await user.save();
+
+    const resetUrl = `${env.frontendUrl}/staff/login?resetToken=${rawResetToken}`;
+    await sendEmail(
+      cleanEmail,
+      'Password Reset Request — FoodHub ERP',
+      `<p>Hello ${user.name},</p>
+       <p>Click to reset your password (valid for 1 hour): <a href="${resetUrl}">Reset Password</a></p>`
+    );
+
+    await AuditLog.create({
+      userId: user._id,
+      userName: user.name,
+      userRole: user.role,
+      organizationId: user.organizationId,
+      branchId: user.branchId,
+      action: 'PASSWORD_RESET_REQUESTED',
+      entityType: 'User',
+      entityId: user._id.toString(),
+      ipAddress: req.ip,
+    });
+
+    res.json({
+      success: true,
+      message: 'If an account exists for that email, a password reset link has been sent.',
+      ...(env.nodeEnv !== 'production' ? { devResetToken: rawResetToken } : {}),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Complete Password Reset & Revoke All Existing Sessions
+ */
+export const resetPassword = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const { token, newPassword } = req.body;
+    if (!token || !newPassword) {
+      throw createError('Reset token and new password are required', 400);
+    }
+    if (newPassword.length < 6) {
+      throw createError('Password must be at least 6 characters', 400);
+    }
+
+    const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
+    const user = await User.findOne({
+      passwordResetToken: hashedToken,
+      passwordResetExpiry: { $gt: new Date() },
+    });
+
+    if (!user) {
+      throw createError('Invalid or expired password reset token', 400);
+    }
+
+    user.password = await hashPassword(newPassword);
+    user.passwordResetToken = undefined;
+    user.passwordResetExpiry = undefined;
+    user.loginAttempts = 0;
+    user.lockUntil = undefined;
+    await user.save();
+
+    // Revoke all active sessions after password reset
+    await StaffSession.updateMany(
+      { userId: user._id, isActive: true },
+      { isActive: false, revokedAt: new Date() }
+    );
+
+    await AuditLog.create({
+      userId: user._id,
+      userName: user.name,
+      userRole: user.role,
+      organizationId: user.organizationId,
+      branchId: user.branchId,
+      action: 'PASSWORD_RESET_COMPLETED',
+      entityType: 'User',
+      entityId: user._id.toString(),
+      ipAddress: req.ip,
+    });
+
+    res.json({
+      success: true,
+      message: 'Password updated successfully. Please log in with your new password.',
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Get current staff profile, memberships, roles & authorized workspaces
  */
 export const getStaffMe = async (
   req: AuthRequest,
@@ -685,23 +1190,25 @@ export const getStaffMe = async (
     const user = await User.findById(req.user._id)
       .select('-password')
       .populate('branchId', 'name address code')
-      .populate('organizationId', 'name');
+      .populate('organizationId', 'name slug settings')
+      .populate('assignedBranches', 'name code');
 
     if (!user) {
       throw createError('Staff user not found', 404);
     }
 
+    const effectiveRoles = Array.from(new Set([user.role, ...(user.roles || [])]));
+
     res.json({
       success: true,
       user: {
         ...user.toObject(),
+        roles: effectiveRoles,
         portal: getPortalForRole(user.role),
+        workspaces: getWorkspacesForUser(user),
       },
     });
   } catch (error) {
     next(error);
   }
 };
-
-
-

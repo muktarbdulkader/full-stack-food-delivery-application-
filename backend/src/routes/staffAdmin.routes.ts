@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   getStaffList,
   inviteStaff,
+  resendInvitation,
   createStaffDirect,
   updateStaffMember,
   revokeStaffSessions,
@@ -20,7 +21,9 @@ const router = Router();
 
 // Protect all admin staff management routes with tenant isolation
 router.use(protect);
-router.use(authorizeRoles('admin', 'super_admin', 'business_owner', 'branch_manager'));
+router.use(
+  authorizeRoles('admin', 'super_admin', 'business_owner', 'restaurant_admin', 'branch_manager')
+);
 router.use(enforceTenantIsolation);
 
 // Staff Directory
@@ -37,10 +40,10 @@ router.post('/requests/:id/reject', rejectRegistrationRequest);
 
 // Invitations
 router.get('/invitations/list', getInvitations);
+router.post('/invitations/:id/resend', resendInvitation);
 router.post('/invitations/:id/revoke', revokeInvitation);
 
 // Activity Logs
 router.get('/activity/logs', getStaffActivityLogs);
 
 export default router;
-

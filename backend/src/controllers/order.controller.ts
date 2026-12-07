@@ -2,8 +2,15 @@ import { Response, NextFunction } from 'express';
 import { Order } from '../models/Order.model';
 import { Food } from '../models/Food.model';
 import { User } from '../models/User.model';
+import { Branch } from '../models/Branch.model';
+import { AuditLog } from '../models/AuditLog.model';
 import { createError } from '../middlewares/error.middleware';
 import { AuthRequest } from '../middlewares/auth.middleware';
+import {
+  TenantScopedRequest,
+  assertTenantRecord,
+  getTenantFilter,
+} from '../middlewares/tenant.middleware';
 import { sendOrderConfirmation, sendOrderStatusUpdate } from '../utils/email';
 
 export const createOrder = async (
@@ -12,7 +19,7 @@ export const createOrder = async (
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { items, location, payment, phone, notes } = req.body;
+    const { items, location, payment, phone, notes, branchId } = req.body;
     const userId = req.user!._id;
 
     if (!items || items.length === 0) {
@@ -21,22 +28,50 @@ export const createOrder = async (
 
     let totalAmount = 0;
     const orderItems = [];
+    let resolvedOrgId: any = undefined;
+    let resolvedBranchId: any = branchId;
 
     for (const item of items) {
       const food = await Food.findById(item.foodId);
       if (!food) throw createError(`Food with id ${item.foodId} not found`, 404);
       if (!food.isAvailable) throw createError(`${food.name} is not available`, 400);
 
+      if (!resolvedOrgId && food.organizationId) {
+        resolvedOrgId = food.organizationId;
+      }
+      if (!resolvedBranchId && food.branchId) {
+        resolvedBranchId = food.branchId;
+      }
+
       totalAmount += food.price * item.quantity;
-      orderItems.push({ food: food._id, quantity: item.quantity, price: food.price });
+      orderItems.push({
+        food: food._id,
+        quantity: item.quantity,
+        price: food.price,
+        station: food.kitchenStation || 'Main Kitchen',
+      });
     }
 
-    const deliveryAddress = location ? `${location.address}, ${location.city}, ${location.zipCode || ''}` : '';
+    if (resolvedOrgId && !resolvedBranchId) {
+      const mainBranch = await Branch.findOne({ organizationId: resolvedOrgId, isActive: true }).sort({
+        isMainBranch: -1,
+      });
+      resolvedBranchId = mainBranch?._id;
+    }
+
+    const deliveryAddress = location
+      ? `${location.address}, ${location.city}, ${location.zipCode || ''}`
+      : '';
     const estimatedDelivery = new Date(Date.now() + 45 * 60 * 1000);
 
     const order = await Order.create({
+      orderNumber: `DEL-${Date.now().toString(36).toUpperCase()}`,
+      orderType: 'delivery',
+      organizationId: resolvedOrgId,
+      branchId: resolvedBranchId,
       user: userId,
       items: orderItems,
+      subtotal: totalAmount,
       totalAmount,
       deliveryAddress,
       location,
@@ -53,7 +88,6 @@ export const createOrder = async (
       .populate('items.food', 'name price image')
       .populate('user', 'name email');
 
-    // Send confirmation email
     const user = await User.findById(userId);
     if (user?.email) {
       sendOrderConfirmation(user.email, order._id.toString(), totalAmount);
@@ -93,7 +127,15 @@ export const getOrderById = async (
 
     if (!order) throw createError('Order not found', 404);
 
-    if (req.user!.role !== 'admin' && (!order.user || order.user?._id?.toString() !== req.user!._id.toString())) {
+    const isOwner = order.user && (order.user as any)._id?.toString() === req.user!._id.toString();
+    const isStaffSameOrg =
+      req.user!.role !== 'user' &&
+      req.user!.role !== 'guest' &&
+      (req.user!.role === 'super_admin' ||
+        (req.user!.organizationId &&
+          order.organizationId?.toString() === req.user!.organizationId.toString()));
+
+    if (!isOwner && !isStaffSameOrg) {
       throw createError('Not authorized', 403);
     }
 
@@ -104,19 +146,16 @@ export const getOrderById = async (
 };
 
 export const getAllOrders = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { status, branchId } = req.query;
-    const filter: Record<string, unknown> = {};
+    const { status } = req.query;
+    const filter: Record<string, unknown> = {
+      ...getTenantFilter(req, false),
+    };
     if (status) filter.status = status;
-
-    if (req.user?.role !== 'super_admin' && req.user?.organizationId) {
-      filter.organizationId = req.user.organizationId;
-    }
-    if (branchId) filter.branchId = branchId;
 
     const orders = await Order.find(filter)
       .populate('items.food', 'name price image')
@@ -130,23 +169,33 @@ export const getAllOrders = async (
 };
 
 export const updateOrderStatus = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
     const { status } = req.body;
-    const validStatuses = ['pending', 'confirmed', 'preparing', 'out_for_delivery', 'delivered', 'cancelled'];
+    const validStatuses = [
+      'pending',
+      'confirmed',
+      'preparing',
+      'ready',
+      'served',
+      'out_for_delivery',
+      'delivered',
+      'cancelled',
+    ];
 
     if (!validStatuses.includes(status)) throw createError('Invalid status', 400);
 
     const order = await Order.findById(req.params.id).populate('user', 'email');
     if (!order) throw createError('Order not found', 404);
 
+    assertTenantRecord(req, order.organizationId, 'Order');
+
     const previousStatus = order.status;
     order.status = status;
 
-    // Add to status history
     if (!order.statusHistory) order.statusHistory = [];
     order.statusHistory.push({
       status,
@@ -154,28 +203,34 @@ export const updateOrderStatus = async (
       note: `Status changed from ${previousStatus} to ${status}`,
     });
 
-    // Auto-set payment as paid when delivered
     if (status === 'delivered') {
-      order.payment.status = 'paid';
-      order.payment.paidAt = new Date();
       if (order.tracking) {
         order.tracking.deliveredAt = new Date();
       }
     }
 
-    // Set estimated delivery when confirmed
     if (status === 'confirmed' && !order.estimatedDelivery) {
-      order.estimatedDelivery = new Date(Date.now() + 45 * 60 * 1000); // 45 minutes
+      order.estimatedDelivery = new Date(Date.now() + 45 * 60 * 1000);
     }
 
-    // Set estimated delivery when preparing
     if (status === 'preparing' && !order.estimatedDelivery) {
-      order.estimatedDelivery = new Date(Date.now() + 30 * 60 * 1000); // 30 minutes
+      order.estimatedDelivery = new Date(Date.now() + 30 * 60 * 1000);
     }
 
     await order.save();
 
-    // Send email notification
+    await AuditLog.create({
+      userId: req.user?._id,
+      userName: req.user?.name,
+      userRole: req.user?.role,
+      organizationId: order.organizationId,
+      branchId: order.branchId,
+      action: `ORDER_STATUS_${status.toUpperCase()}`,
+      entityType: 'Order',
+      entityId: order._id.toString(),
+      details: { previousStatus, status },
+    });
+
     const userEmail = (order.user as unknown as { email: string })?.email;
     if (userEmail) {
       sendOrderStatusUpdate(userEmail, order._id.toString(), status);
@@ -202,13 +257,47 @@ export const processPayment = async (
     const order = await Order.findById(orderId);
     if (!order) throw createError('Order not found', 404);
 
+    // Only order owner or same-org cashier/admin can mark payment
+    const isCustomerOwner = order.user?.toString() === req.user!._id.toString();
+    const isStaffCashier =
+      ['cashier', 'business_owner', 'restaurant_admin', 'branch_manager', 'admin', 'super_admin'].includes(
+        req.user!.role
+      ) &&
+      (req.user!.role === 'super_admin' ||
+        order.organizationId?.toString() === req.user!.organizationId?.toString());
+
+    if (!isCustomerOwner && !isStaffCashier) {
+      throw createError('Not authorized to record payment for this order', 403);
+    }
+
+    // Customers cannot self-mark an unpaid order as 'paid' without verified provider callback/cashier
+    if (isCustomerOwner && !isStaffCashier) {
+      throw createError(
+        'Direct client payment confirmation is disabled. Use /api/payments/initiate and provider verification.',
+        403
+      );
+    }
+
     order.payment = {
       method: paymentMethod,
       status: 'paid',
       transactionId,
       paidAt: new Date(),
+      confirmedBy: req.user!._id,
     };
     await order.save();
+
+    await AuditLog.create({
+      userId: req.user!._id,
+      userName: req.user!.name,
+      userRole: req.user!.role,
+      organizationId: order.organizationId,
+      branchId: order.branchId,
+      action: 'PAYMENT_COLLECTED',
+      entityType: 'Order',
+      entityId: order._id.toString(),
+      details: { method: paymentMethod, amount: order.totalAmount },
+    });
 
     res.status(200).json({ status: 'success', message: 'Payment processed', data: { order } });
   } catch (error) {

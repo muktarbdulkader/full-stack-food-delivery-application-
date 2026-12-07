@@ -100,6 +100,7 @@ export default function StaffRegister() {
         email: formData.email,
         phone: formData.phone,
         requestedRole: formData.requestedRole,
+        organizationId: selectedOrgId || undefined,
         requestedBranchId: selectedBranchId || undefined,
         password: formData.password,
       });

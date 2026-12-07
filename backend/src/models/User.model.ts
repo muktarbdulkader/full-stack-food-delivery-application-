@@ -25,6 +25,7 @@ export interface IUser extends Document {
   email: string;
   password: string;
   role: UserRole;
+  roles?: UserRole[];
   organizationId?: mongoose.Types.ObjectId;
   branchId?: mongoose.Types.ObjectId;
   assignedBranches?: mongoose.Types.ObjectId[];
@@ -90,6 +91,10 @@ const userSchema = new Schema<IUser>(
       ],
       default: 'user',
       index: true,
+    },
+    roles: {
+      type: [String],
+      default: [],
     },
     organizationId: {
       type: Schema.Types.ObjectId,

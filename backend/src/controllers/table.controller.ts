@@ -1,28 +1,29 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { RestaurantTable } from '../models/RestaurantTable.model';
 import { TableSession } from '../models/TableSession.model';
 import { Branch } from '../models/Branch.model';
 import { createError } from '../middlewares/error.middleware';
-import { AuthRequest } from '../middlewares/auth.middleware';
 import { generateSecureQRToken, generateTableQRCodeDataUrl } from '../services/qr.service';
 import { AuditLog } from '../models/AuditLog.model';
 import { emitTableStatusUpdate } from '../services/socket.service';
+import {
+  TenantScopedRequest,
+  assertTenantRecord,
+  getTenantFilter,
+} from '../middlewares/tenant.middleware';
 
 export const getAllTables = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const { branchId, area, status } = req.query;
-    const filter: Record<string, any> = { isActive: true };
+    const { area, status } = req.query;
+    const filter: Record<string, any> = {
+      isActive: true,
+      ...getTenantFilter(req, true),
+    };
 
-    // Strict multi-tenant isolation
-    if (req.user?.role !== 'super_admin' && req.user?.organizationId) {
-      filter.organizationId = req.user.organizationId;
-    }
-
-    if (branchId) filter.branchId = branchId;
     if (area) filter.diningArea = area;
     if (status) filter.status = status;
 
@@ -42,7 +43,7 @@ export const getAllTables = async (
 };
 
 export const getTableById = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
@@ -62,6 +63,8 @@ export const getTableById = async (
       throw createError('Table not found', 404);
     }
 
+    assertTenantRecord(req, table.organizationId, 'Table');
+
     res.status(200).json({
       status: 'success',
       data: { table },
@@ -72,32 +75,27 @@ export const getTableById = async (
 };
 
 export const createTable = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
     const { branchId, tableNumber, name, diningArea, capacity, notes } = req.body;
+    const targetBranchId = branchId || req.tenantScope?.branchId?.toString();
 
-    if (!branchId || !tableNumber || !name) {
+    if (!targetBranchId || !tableNumber || !name) {
       throw createError('Branch ID, Table Number, and Name are required', 400);
     }
 
-    const branch = await Branch.findById(branchId);
+    const branch = await Branch.findById(targetBranchId);
     if (!branch) {
       throw createError('Branch not found', 404);
     }
 
-    if (
-      req.user?.role !== 'super_admin' &&
-      req.user?.organizationId &&
-      branch.organizationId.toString() !== req.user.organizationId.toString()
-    ) {
-      throw createError('Access denied: branch belongs to another organization', 403);
-    }
+    assertTenantRecord(req, branch.organizationId, 'Branch');
 
     const existingTable = await RestaurantTable.findOne({
-      branchId,
+      branchId: branch._id,
       tableNumber,
       isActive: true,
     });
@@ -105,13 +103,12 @@ export const createTable = async (
       throw createError(`Table #${tableNumber} already exists in this branch`, 400);
     }
 
-    // Generate secure QR token & QR data URL
     const qrToken = generateSecureQRToken();
     const qrCodeUrl = await generateTableQRCodeDataUrl(qrToken);
 
     const table = await RestaurantTable.create({
       organizationId: branch.organizationId,
-      branchId,
+      branchId: branch._id,
       tableNumber,
       name,
       diningArea: diningArea || 'Main Dining',
@@ -124,7 +121,7 @@ export const createTable = async (
 
     await AuditLog.create({
       organizationId: branch.organizationId,
-      branchId,
+      branchId: branch._id,
       userId: req.user?._id,
       userName: req.user?.name,
       userRole: req.user?.role,
@@ -145,7 +142,7 @@ export const createTable = async (
 };
 
 export const updateTable = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
@@ -158,22 +155,38 @@ export const updateTable = async (
       throw createError('Table not found', 404);
     }
 
-    if (name) table.name = name;
-    if (diningArea) table.diningArea = diningArea;
-    if (capacity) table.capacity = capacity;
-    if (notes !== undefined) table.notes = notes;
+    assertTenantRecord(req, table.organizationId, 'Table');
 
-    // Check status override
+    const isWaiter = req.user?.role === 'waiter';
+    if (!isWaiter) {
+      if (name) table.name = name;
+      if (diningArea) table.diningArea = diningArea;
+      if (capacity) table.capacity = capacity;
+      if (notes !== undefined) table.notes = notes;
+    }
+
     if (status && status !== table.status) {
-      // Validate: do not allow marking available if active session with unpaid balance exists
+      // Only release table after payment settlement and cleaning process
       if (status === 'available' && table.currentSessionId) {
         const session = await TableSession.findById(table.currentSessionId);
-        if (session && session.status === 'active' && session.paymentStatus !== 'paid' && session.totalAmount > 0) {
-          throw createError('Cannot mark table available while an unpaid dining session is active', 400);
+        if (session && session.status !== 'closed' && session.status !== 'settled') {
+          if (session.balanceDue > 0) {
+            throw createError('Cannot release table while an unpaid dining balance remains', 400);
+          }
+          session.status = 'closed';
+          session.closedAt = new Date();
+          session.closedBy = req.user?._id;
+          await session.save();
+          table.currentSessionId = undefined;
         }
       }
       table.status = status;
-      emitTableStatusUpdate(table.branchId.toString(), table._id.toString(), status);
+      emitTableStatusUpdate(
+        table.branchId.toString(),
+        table._id.toString(),
+        status,
+        table.organizationId?.toString()
+      );
     }
 
     await table.save();
@@ -187,7 +200,7 @@ export const updateTable = async (
       action: 'TABLE_UPDATED',
       entityType: 'RestaurantTable',
       entityId: table._id.toString(),
-      details: { name, diningArea, capacity, status },
+      details: { name: table.name, status: table.status },
     });
 
     res.status(200).json({
@@ -200,7 +213,7 @@ export const updateTable = async (
 };
 
 export const deleteTable = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
@@ -208,6 +221,8 @@ export const deleteTable = async (
     const { id } = req.params;
     const table = await RestaurantTable.findById(id);
     if (!table) throw createError('Table not found', 404);
+
+    assertTenantRecord(req, table.organizationId, 'Table');
 
     table.isActive = false;
     await table.save();
@@ -233,7 +248,7 @@ export const deleteTable = async (
 };
 
 export const regenerateQRCode = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
@@ -242,12 +257,25 @@ export const regenerateQRCode = async (
     const table = await RestaurantTable.findById(id);
     if (!table || !table.isActive) throw createError('Table not found', 404);
 
+    assertTenantRecord(req, table.organizationId, 'Table');
+
     const newQrToken = generateSecureQRToken();
     const newQrCodeUrl = await generateTableQRCodeDataUrl(newQrToken);
 
     table.qrToken = newQrToken;
     table.qrCodeUrl = newQrCodeUrl;
     await table.save();
+
+    await AuditLog.create({
+      organizationId: table.organizationId,
+      branchId: table.branchId,
+      userId: req.user?._id,
+      userName: req.user?.name,
+      userRole: req.user?.role,
+      action: 'TABLE_QR_REGENERATED',
+      entityType: 'RestaurantTable',
+      entityId: table._id.toString(),
+    });
 
     res.status(200).json({
       status: 'success',
@@ -263,4 +291,3 @@ export const regenerateQRCode = async (
     next(error);
   }
 };
-

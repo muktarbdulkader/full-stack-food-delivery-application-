@@ -1,19 +1,18 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
 import { Ingredient } from '../models/Ingredient.model';
 import { StockMovement } from '../models/StockMovement.model';
 import { createError } from '../middlewares/error.middleware';
+import {
+  TenantScopedRequest,
+  assertTenantRecord,
+  getTenantFilter,
+} from '../middlewares/tenant.middleware';
 
-// ─── GET All Ingredients ──────────────────────────────────────────────────────
-export const getIngredients = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getIngredients = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId, category, lowStock, search } = req.query;
-    const filter: Record<string, any> = { isActive: true };
-    const user = (req as any).user;
-    if (user?.role !== 'super_admin' && user?.organizationId) {
-      filter.organizationId = user.organizationId;
-    }
-    if (branchId) filter.branchId = branchId;
+    const { category, lowStock, search } = req.query;
+    const filter: Record<string, any> = { isActive: true, ...getTenantFilter(req, true) };
     if (category) filter.category = category;
     if (search) filter.name = { $regex: search, $options: 'i' };
 
@@ -22,7 +21,6 @@ export const getIngredients = async (req: Request, res: Response, next: NextFunc
       .sort({ name: 1 })
       .lean();
 
-    // Apply low-stock filter after query (virtual field)
     const result = lowStock === 'true'
       ? ingredients.filter((i) => i.currentStock <= i.minimumStock)
       : ingredients;
@@ -31,26 +29,26 @@ export const getIngredients = async (req: Request, res: Response, next: NextFunc
   } catch (error) { next(error); }
 };
 
-// ─── GET Single Ingredient ────────────────────────────────────────────────────
-export const getIngredient = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getIngredient = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
     const ingredient = await Ingredient.findById(req.params.id).populate('supplierId', 'name phone email');
     if (!ingredient) throw createError('Ingredient not found', 404);
+    assertTenantRecord(req, ingredient.organizationId, 'Ingredient');
     res.status(200).json({ status: 'success', data: { ingredient } });
   } catch (error) { next(error); }
 };
 
-// ─── CREATE Ingredient ────────────────────────────────────────────────────────
-export const createIngredient = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const createIngredient = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const user = (req as any).user;
-    const data = { ...req.body };
-    if (user?.organizationId) data.organizationId = user.organizationId;
-    if (user?.branchId && !data.branchId) data.branchId = user.branchId;
+    const tenant = getTenantFilter(req, true);
+    const data = {
+      ...req.body,
+      organizationId: tenant.organizationId,
+      branchId: req.body.branchId || tenant.branchId,
+    };
 
     const ingredient = await Ingredient.create(data);
 
-    // Record opening stock movement if initial stock > 0
     if (ingredient.currentStock > 0) {
       await StockMovement.create({
         organizationId: ingredient.organizationId,
@@ -70,26 +68,31 @@ export const createIngredient = async (req: Request, res: Response, next: NextFu
   } catch (error) { next(error); }
 };
 
-// ─── UPDATE Ingredient ────────────────────────────────────────────────────────
-export const updateIngredient = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const updateIngredient = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const ingredient = await Ingredient.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
-    if (!ingredient) throw createError('Ingredient not found', 404);
+    const existing = await Ingredient.findById(req.params.id);
+    if (!existing) throw createError('Ingredient not found', 404);
+    assertTenantRecord(req, existing.organizationId, 'Ingredient');
+
+    const { organizationId: _ignored, ...payload } = req.body;
+    const ingredient = await Ingredient.findByIdAndUpdate(req.params.id, payload, { new: true, runValidators: true });
     res.status(200).json({ status: 'success', data: { ingredient } });
   } catch (error) { next(error); }
 };
 
-// ─── DELETE Ingredient (soft) ─────────────────────────────────────────────────
-export const deleteIngredient = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const deleteIngredient = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const ingredient = await Ingredient.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
-    if (!ingredient) throw createError('Ingredient not found', 404);
+    const existing = await Ingredient.findById(req.params.id);
+    if (!existing) throw createError('Ingredient not found', 404);
+    assertTenantRecord(req, existing.organizationId, 'Ingredient');
+
+    existing.isActive = false;
+    await existing.save();
     res.status(200).json({ status: 'success', message: 'Ingredient deactivated' });
   } catch (error) { next(error); }
 };
 
-// ─── STOCK IN ─────────────────────────────────────────────────────────────────
-export const stockIn = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const stockIn = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   const session = await mongoose.startSession();
   session.startTransaction();
   try {
@@ -98,6 +101,7 @@ export const stockIn = async (req: Request, res: Response, next: NextFunction): 
 
     const ingredient = await Ingredient.findById(req.params.id).session(session);
     if (!ingredient) throw createError('Ingredient not found', 404);
+    assertTenantRecord(req, ingredient.organizationId, 'Ingredient');
 
     const stockBefore = ingredient.currentStock;
     ingredient.currentStock += quantity;
@@ -117,7 +121,7 @@ export const stockIn = async (req: Request, res: Response, next: NextFunction): 
       stockBefore,
       stockAfter: ingredient.currentStock,
       purchaseOrderId,
-      performedBy: (req as any).user?._id,
+      performedBy: req.user?._id,
       note: note || 'Stock received',
     }], { session });
 
@@ -131,8 +135,7 @@ export const stockIn = async (req: Request, res: Response, next: NextFunction): 
   }
 };
 
-// ─── STOCK OUT (manual) ───────────────────────────────────────────────────────
-export const stockOut = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const stockOut = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   const session = await mongoose.startSession();
   session.startTransaction();
   try {
@@ -141,6 +144,7 @@ export const stockOut = async (req: Request, res: Response, next: NextFunction):
 
     const ingredient = await Ingredient.findById(req.params.id).session(session);
     if (!ingredient) throw createError('Ingredient not found', 404);
+    assertTenantRecord(req, ingredient.organizationId, 'Ingredient');
     if (ingredient.currentStock < quantity) throw createError(`Insufficient stock. Available: ${ingredient.currentStock} ${ingredient.unit}`, 400);
 
     const stockBefore = ingredient.currentStock;
@@ -157,7 +161,7 @@ export const stockOut = async (req: Request, res: Response, next: NextFunction):
       totalCost: quantity * ingredient.unitCost,
       stockBefore,
       stockAfter: ingredient.currentStock,
-      performedBy: (req as any).user?._id,
+      performedBy: req.user?._id,
       note,
     }], { session });
 
@@ -171,8 +175,7 @@ export const stockOut = async (req: Request, res: Response, next: NextFunction):
   }
 };
 
-// ─── ADJUST Stock ─────────────────────────────────────────────────────────────
-export const adjustStock = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const adjustStock = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   const session = await mongoose.startSession();
   session.startTransaction();
   try {
@@ -181,6 +184,7 @@ export const adjustStock = async (req: Request, res: Response, next: NextFunctio
 
     const ingredient = await Ingredient.findById(req.params.id).session(session);
     if (!ingredient) throw createError('Ingredient not found', 404);
+    assertTenantRecord(req, ingredient.organizationId, 'Ingredient');
 
     const stockBefore = ingredient.currentStock;
     const diff = newQuantity - stockBefore;
@@ -197,7 +201,7 @@ export const adjustStock = async (req: Request, res: Response, next: NextFunctio
       totalCost: Math.abs(diff) * ingredient.unitCost,
       stockBefore,
       stockAfter: newQuantity,
-      performedBy: (req as any).user?._id,
+      performedBy: req.user?._id,
       note: note || `Manual adjustment: ${stockBefore} → ${newQuantity}`,
     }], { session });
 
@@ -211,17 +215,11 @@ export const adjustStock = async (req: Request, res: Response, next: NextFunctio
   }
 };
 
-// ─── GET Stock Movements ──────────────────────────────────────────────────────
-export const getStockMovements = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getStockMovements = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { ingredientId, branchId, movementType, page = '1', limit = '30' } = req.query;
-    const filter: Record<string, any> = {};
-    const user = (req as any).user;
-    if (user?.role !== 'super_admin' && user?.organizationId) {
-      filter.organizationId = user.organizationId;
-    }
+    const { ingredientId, movementType, page = '1', limit = '30' } = req.query;
+    const filter: Record<string, any> = { ...getTenantFilter(req, true) };
     if (ingredientId) filter.ingredient = ingredientId;
-    if (branchId) filter.branchId = branchId;
     if (movementType) filter.movementType = movementType;
 
     const skip = (parseInt(page as string) - 1) * parseInt(limit as string);
@@ -240,16 +238,9 @@ export const getStockMovements = async (req: Request, res: Response, next: NextF
   } catch (error) { next(error); }
 };
 
-// ─── Inventory Dashboard Stats ────────────────────────────────────────────────
-export const getInventoryStats = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getInventoryStats = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId } = req.query;
-    const filter: Record<string, any> = { isActive: true };
-    const user = (req as any).user;
-    if (user?.role !== 'super_admin' && user?.organizationId) {
-      filter.organizationId = user.organizationId;
-    }
-    if (branchId) filter.branchId = branchId;
+    const filter: Record<string, any> = { isActive: true, ...getTenantFilter(req, true) };
 
     const all = await Ingredient.find(filter).lean();
     const totalItems = all.length;
@@ -265,4 +256,3 @@ export const getInventoryStats = async (req: Request, res: Response, next: NextF
     res.status(200).json({ status: 'success', data: { stats: { totalItems, lowStock, outOfStock, totalValue, expiringSoon } } });
   } catch (error) { next(error); }
 };
-

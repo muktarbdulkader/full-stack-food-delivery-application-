@@ -23,6 +23,28 @@ export const staffAuthService = {
     return data;
   },
 
+  async verifyOwnerEmail(body: { email?: string; code?: string; token?: string }) {
+    const res = await fetch(`${API_URL}/staff/verify-owner-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.message || 'Email verification failed');
+    return data;
+  },
+
+  async resendOwnerVerification(email: string) {
+    const res = await fetch(`${API_URL}/staff/resend-owner-verification`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.message || 'Failed to resend verification code');
+    return data;
+  },
+
   async getOrganizations() {
     const res = await fetch(`${API_URL}/staff/organizations`);
     const data = await res.json();
@@ -47,6 +69,7 @@ export const staffAuthService = {
     phone?: string;
     requestedRole: string;
     requestedBranchId?: string;
+    organizationId?: string;
     password: string;
   }) {
     const res = await fetch(`${API_URL}/staff/register-request`, {
@@ -75,8 +98,30 @@ export const staffAuthService = {
     return data;
   },
 
+  async forgotPassword(email: string) {
+    const res = await fetch(`${API_URL}/staff/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.message || 'Password reset request failed');
+    return data;
+  },
+
+  async resetPassword(token: string, newPassword: string) {
+    const res = await fetch(`${API_URL}/staff/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, newPassword }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.message || 'Password reset failed');
+    return data;
+  },
+
   async logout() {
-    const token = localStorage.getItem('staffToken');
+    const token = localStorage.getItem('staffToken') || localStorage.getItem('adminToken');
     const refreshToken = localStorage.getItem('staffRefreshToken');
     try {
       if (token) {
@@ -105,4 +150,3 @@ export const staffAuthService = {
     return data.user;
   },
 };
-

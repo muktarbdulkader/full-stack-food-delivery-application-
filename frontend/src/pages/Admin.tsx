@@ -3,9 +3,11 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useSelector, useDispatch } from 'react-redux';
 import type { RootState } from '../store/store';
 import { adminLogout, setAdminCredentials } from '../store/authSlice';
+import { setStaffCredentials, staffLogout } from '../store/staffAuthSlice';
 import { foodService } from '../services/food.service';
 import { adminService } from '../services/admin.service';
 import { authService } from '../services/auth.service';
+import { staffAuthService } from '../services/staffAuth.service';
 import type { Food, Order } from '../services/food.service';
 import StaffManagement from './admin/StaffManagement';
 import AnalyticsDashboard from './admin/AnalyticsDashboard';
@@ -41,15 +43,26 @@ export type AdminTab =
   | 'finance'
   | 'hr';
 
+const ADMIN_DASHBOARD_ROLES = [
+  'admin',
+  'super_admin',
+  'business_owner',
+  'restaurant_admin',
+  'branch_manager',
+  'accountant',
+  'hr_manager',
+  'inventory_manager',
+];
+
 const Admin = () => {
   const { isAdminAuthenticated, admin } = useSelector((state: RootState) => state.auth);
+  const { isStaffAuthenticated, staffUser } = useSelector((state: RootState) => state.staffAuth);
   const dispatch = useDispatch();
   const [searchParams, setSearchParams] = useSearchParams();
   
   // Auth state
   const [showAuth, setShowAuth] = useState(false);
-  const [isLogin, setIsLogin] = useState(true);
-  const [authForm, setAuthForm] = useState({ name: '', email: '', password: '', adminCode: '' });
+  const [authForm, setAuthForm] = useState({ email: '', password: '' });
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
 
@@ -80,8 +93,13 @@ const Admin = () => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [form, setForm] = useState({ name: '', description: '', price: '', category: '', image: '', isAvailable: true });
 
-  // Check if user is admin
-  const isAdmin = isAdminAuthenticated && admin?.role === 'admin';
+  // Check if user is an authorized restaurant owner, manager, or admin
+  const activeAdminUser = (isStaffAuthenticated && staffUser && ADMIN_DASHBOARD_ROLES.includes(staffUser.role))
+    ? staffUser
+    : (isAdminAuthenticated && admin && ADMIN_DASHBOARD_ROLES.includes(admin.role))
+    ? admin
+    : null;
+  const isAdmin = !!activeAdminUser;
 
   useEffect(() => {
     if (isAdmin) {
@@ -99,32 +117,48 @@ const Admin = () => {
     setAuthLoading(true);
 
     try {
-      if (isLogin) {
-        // Use admin-specific login - only check Admin collection
-        const response = await authService.adminLogin({ email: authForm.email, password: authForm.password });
-        if (response.data.user.role !== 'admin') {
-          setAuthError('Access denied. This portal is for administrators only.');
-          setAuthLoading(false);
-          return;
-        }
-        dispatch(setAdminCredentials({ user: response.data.user, token: response.data.token }));
-      } else {
-        const response = await authService.registerAdmin({
-          name: authForm.name, email: authForm.email, password: authForm.password, adminCode: authForm.adminCode
-        });
-        dispatch(setAdminCredentials({ user: response.data.user, token: response.data.token }));
+      const response = await authService.adminLogin({
+        email: authForm.email,
+        password: authForm.password,
+      });
+      const userObj = response.data.user;
+      const refreshToken = (response.data as any).refreshToken;
+
+      if (!ADMIN_DASHBOARD_ROLES.includes(userObj.role)) {
+        setAuthError('Access denied. This portal is for restaurant owners and administrators.');
+        setAuthLoading(false);
+        return;
       }
+
+      dispatch(setAdminCredentials({ user: userObj, token: response.data.token }));
+      dispatch(
+        setStaffCredentials({
+          user: {
+            _id: userObj._id || userObj.id,
+            name: userObj.name,
+            email: userObj.email,
+            role: userObj.role,
+            organizationId: userObj.organizationId,
+            branchId: userObj.branchId,
+            permissions: userObj.permissions,
+            portal: '/admin',
+          },
+          token: response.data.token,
+          refreshToken,
+        })
+      );
     } catch (err: unknown) {
       const error = err as { response?: { data?: { message?: string } } };
       setAuthError(error.response?.data?.message || 'Invalid credentials. Please try again.');
-      // Stay on admin login page - don't redirect anywhere
     } finally {
       setAuthLoading(false);
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await staffAuthService.logout();
     dispatch(adminLogout());
+    dispatch(staffLogout());
     setShowAuth(true);
   };
 
@@ -254,7 +288,7 @@ const Admin = () => {
             </div>
 
             <h2 className="text-2xl font-bold text-white text-center mb-6">
-              {isLogin ? 'Admin Login' : 'Admin Registration'}
+              Restaurant Owner &amp; Admin Login
             </h2>
 
             {authError && (
@@ -264,20 +298,11 @@ const Admin = () => {
             )}
 
             <form onSubmit={handleAuth} className="space-y-4">
-              {!isLogin && (
-                <div>
-                  <label className="block text-slate-300 text-sm font-medium mb-2">Full Name</label>
-                  <input type="text" value={authForm.name} onChange={(e) => setAuthForm({ ...authForm, name: e.target.value })} required={!isLogin}
-                    className="w-full bg-slate-700/50 border border-slate-600 rounded-xl px-4 py-3 text-white placeholder-slate-400 focus:outline-none focus:border-amber-500 focus:ring-1 focus:ring-amber-500"
-                    placeholder="Your full name" />
-                </div>
-              )}
-
               <div>
                 <label className="block text-slate-300 text-sm font-medium mb-2">Email Address</label>
                 <input type="email" value={authForm.email} onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })} required
                   className="w-full bg-slate-700/50 border border-slate-600 rounded-xl px-4 py-3 text-white placeholder-slate-400 focus:outline-none focus:border-amber-500 focus:ring-1 focus:ring-amber-500"
-                  placeholder="admin@example.com" />
+                  placeholder="owner@restaurant.com" />
               </div>
 
               <div>
@@ -287,28 +312,18 @@ const Admin = () => {
                   placeholder="••••••••" />
               </div>
 
-              {!isLogin && (
-                <div>
-                  <label className="block text-slate-300 text-sm font-medium mb-2">Admin Secret Code</label>
-                  <input type="password" value={authForm.adminCode} onChange={(e) => setAuthForm({ ...authForm, adminCode: e.target.value })} required={!isLogin}
-                    className="w-full bg-slate-700/50 border border-slate-600 rounded-xl px-4 py-3 text-white placeholder-slate-400 focus:outline-none focus:border-amber-500 focus:ring-1 focus:ring-amber-500"
-                    placeholder="Enter admin secret code" />
-                  <p className="text-slate-500 text-xs mt-1">Contact system administrator for the code</p>
-                </div>
-              )}
-
               <button type="submit" disabled={authLoading}
                 className="w-full py-3.5 bg-gradient-to-r from-amber-500 to-orange-500 text-white rounded-xl font-semibold hover:from-amber-600 hover:to-orange-600 transition shadow-lg shadow-amber-500/20 disabled:opacity-50">
-                {authLoading ? 'Please wait...' : isLogin ? 'Login to Dashboard' : 'Create Admin Account'}
+                {authLoading ? 'Signing in...' : 'Login to Command Center'}
               </button>
             </form>
 
-            <div className="mt-6 text-center">
+            <div className="mt-6 text-center text-sm">
               <p className="text-slate-400">
-                {isLogin ? "Don't have an admin account? " : 'Already have an account? '}
-                <button onClick={() => { setIsLogin(!isLogin); setAuthError(''); }} className="text-amber-400 hover:underline font-semibold">
-                  {isLogin ? 'Register' : 'Login'}
-                </button>
+                Launching a new restaurant?{' '}
+                <Link to="/restaurant/register" className="text-amber-400 hover:underline font-semibold">
+                  Create Restaurant Organization →
+                </Link>
               </p>
             </div>
 

@@ -4,15 +4,26 @@ import { env } from '../config/env';
 export interface JwtPayload {
   userId: string;
   role: string;
+  roles?: string[];
+  organizationId?: string;
+  branchId?: string;
+  sessionId?: string;
 }
 
-export const generateToken = (payload: JwtPayload): string => {
+export const generateToken = (
+  payload: JwtPayload,
+  expiresIn?: string
+): string => {
   const secret = env.jwtSecret;
-  const expiresIn = env.jwtExpiresIn;
-  
+  const exp = expiresIn || env.jwtExpiresIn;
+
   return jwt.sign(payload, secret, {
-    expiresIn: expiresIn as jwt.SignOptions['expiresIn'],
+    expiresIn: exp as jwt.SignOptions['expiresIn'],
   });
+};
+
+export const generateStaffAccessToken = (payload: JwtPayload): string => {
+  return generateToken(payload, process.env.STAFF_JWT_EXPIRES_IN || '2h');
 };
 
 export const verifyToken = (token: string): JwtPayload => {

@@ -3,26 +3,27 @@ import { Organization } from '../models/Organization.model';
 import { Branch } from '../models/Branch.model';
 import { RestaurantTable } from '../models/RestaurantTable.model';
 import { Order } from '../models/Order.model';
-import { AuthRequest } from '../middlewares/auth.middleware';
+import { AuditLog } from '../models/AuditLog.model';
 import { createError } from '../middlewares/error.middleware';
+import {
+  TenantScopedRequest,
+  assertTenantRecord,
+} from '../middlewares/tenant.middleware';
 
 export const getOrganizationProfile = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const orgId = req.user?.organizationId;
-    let org = orgId ? await Organization.findById(orgId) : await Organization.findOne({ isActive: true });
+    const orgId = req.tenantScope?.organizationId || req.user?.organizationId;
+    if (!orgId) {
+      throw createError('Organization not found for user', 404);
+    }
+
+    const org = await Organization.findById(orgId);
     if (!org) {
-      org = await Organization.create({
-        name: 'FoodHub Ethiopia',
-        slug: 'foodhub-ethiopia',
-        contactEmail: 'admin@foodhub.et',
-        contactPhone: '+251 911 234 567',
-        businessType: 'chain',
-        address: { city: 'Addis Ababa', country: 'Ethiopia' },
-      });
+      throw createError('Organization not found', 404);
     }
 
     const branches = await Branch.find({ organizationId: org._id, isActive: true });
@@ -40,14 +41,19 @@ export const getOrganizationProfile = async (
 };
 
 export const createBranch = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
     const { name, code, phone, email, address, operatingHours, diningAreas } = req.body;
-    const orgId = req.user?.organizationId || req.body.organizationId;
-    let org = orgId ? await Organization.findById(orgId) : await Organization.findOne({ isActive: true });
+    const orgId = req.tenantScope?.organizationId || req.user?.organizationId;
+
+    if (!orgId) {
+      throw createError('Organization ID required to create a branch', 403);
+    }
+
+    const org = await Organization.findById(orgId);
     if (!org) {
       throw createError('Organization not found', 404);
     }
@@ -68,6 +74,18 @@ export const createBranch = async (
       diningAreas: diningAreas || ['Main Hall', 'VIP Section', 'Patio'],
     });
 
+    await AuditLog.create({
+      userId: req.user?._id,
+      userName: req.user?.name,
+      userRole: req.user?.role,
+      organizationId: org._id,
+      branchId: branch._id,
+      action: 'BRANCH_CREATED',
+      entityType: 'Branch',
+      entityId: branch._id.toString(),
+      details: { name, code },
+    });
+
     res.status(201).json({
       status: 'success',
       message: `Branch '${name}' created successfully`,
@@ -79,16 +97,21 @@ export const createBranch = async (
 };
 
 export const getBranches = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const orgId = req.user?.organizationId || req.query.organizationId;
+    const orgId =
+      req.user && req.user.role !== 'super_admin'
+        ? req.user.organizationId
+        : req.query.organizationId;
+
     const filter: Record<string, any> = { isActive: true };
     if (orgId) {
       filter.organizationId = orgId;
     }
+
     const branches = await Branch.find(filter).sort({ isMainBranch: -1, name: 1 });
     res.status(200).json({
       status: 'success',
@@ -101,7 +124,7 @@ export const getBranches = async (
 };
 
 export const getBranchDashboardStats = async (
-  req: AuthRequest,
+  req: TenantScopedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
@@ -110,6 +133,8 @@ export const getBranchDashboardStats = async (
 
     const branch = await Branch.findById(branchId);
     if (!branch) throw createError('Branch not found', 404);
+
+    assertTenantRecord(req, branch.organizationId, 'Branch');
 
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -123,7 +148,11 @@ export const getBranchDashboardStats = async (
       activeDineInSessions,
     ] = await Promise.all([
       RestaurantTable.countDocuments({ branchId, isActive: true }),
-      RestaurantTable.countDocuments({ branchId, status: { $in: ['occupied', 'waiting_for_food', 'waiting_for_payment'] }, isActive: true }),
+      RestaurantTable.countDocuments({
+        branchId,
+        status: { $in: ['occupied', 'waiting_for_food', 'waiting_for_payment'] },
+        isActive: true,
+      }),
       RestaurantTable.countDocuments({ branchId, status: 'available', isActive: true }),
       Order.countDocuments({ branchId, createdAt: { $gte: today } }),
       Order.aggregate([
@@ -155,4 +184,3 @@ export const getBranchDashboardStats = async (
     next(error);
   }
 };
-

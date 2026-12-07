@@ -13,6 +13,10 @@ export interface IStaffRegistrationRequest extends Document {
   reviewedBy?: mongoose.Types.ObjectId;
   reviewedAt?: Date;
   rejectionReason?: string;
+  verificationTokenHash?: string;
+  verificationCodeHash?: string;
+  verificationExpiresAt?: Date;
+  organizationPayload?: Record<string, any>;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -25,7 +29,7 @@ const staffRegistrationRequestSchema = new Schema<IStaffRegistrationRequest>(
     hashedPassword: { type: String, required: true },
     requestedRole: { type: String, required: true },
     requestedBranchId: { type: Schema.Types.ObjectId, ref: 'Branch' },
-    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization' },
+    organizationId: { type: Schema.Types.ObjectId, ref: 'Organization', index: true },
     status: {
       type: String,
       enum: ['pending', 'approved', 'rejected'],
@@ -35,6 +39,10 @@ const staffRegistrationRequestSchema = new Schema<IStaffRegistrationRequest>(
     reviewedBy: { type: Schema.Types.ObjectId, ref: 'User' },
     reviewedAt: Date,
     rejectionReason: { type: String, trim: true },
+    verificationTokenHash: { type: String, index: true },
+    verificationCodeHash: { type: String },
+    verificationExpiresAt: { type: Date },
+    organizationPayload: { type: Schema.Types.Mixed },
   },
   { timestamps: true }
 );
@@ -43,4 +51,3 @@ export const StaffRegistrationRequest = mongoose.model<IStaffRegistrationRequest
   'StaffRegistrationRequest',
   staffRegistrationRequestSchema
 );
-

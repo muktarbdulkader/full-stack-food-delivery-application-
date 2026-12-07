@@ -8,10 +8,11 @@ import {
   getOrderDetails,
 } from '../controllers/admin.controller';
 import { protect, adminOnly } from '../middlewares/auth.middleware';
+import { enforceTenantIsolation } from '../middlewares/tenant.middleware';
 
 const router = Router();
 
-router.use(protect, adminOnly);
+router.use(protect, adminOnly, enforceTenantIsolation);
 
 router.get('/stats', getDashboardStats);
 router.get('/users', getAllUsers);

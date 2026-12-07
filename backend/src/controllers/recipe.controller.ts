@@ -1,9 +1,13 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { Recipe } from '../models/Recipe.model';
 import { Ingredient } from '../models/Ingredient.model';
 import { createError } from '../middlewares/error.middleware';
+import {
+  TenantScopedRequest,
+  assertTenantRecord,
+  getTenantFilter,
+} from '../middlewares/tenant.middleware';
 
-// ─── Helper: recalculate food cost from ingredients ───────────────────────────
 const calculateFoodCost = async (
   ingredients: { ingredient: any; quantity: number; wastagePercent?: number }[]
 ): Promise<number> => {
@@ -18,12 +22,10 @@ const calculateFoodCost = async (
   return parseFloat(cost.toFixed(2));
 };
 
-// ─── GET All Recipes ──────────────────────────────────────────────────────────
-export const getRecipes = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getRecipes = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId, search } = req.query;
-    const filter: Record<string, any> = { isActive: true };
-    if (branchId) filter.branchId = branchId;
+    const { search } = req.query;
+    const filter: Record<string, any> = { isActive: true, ...getTenantFilter(req, true) };
     if (search) filter.name = { $regex: search, $options: 'i' };
 
     const recipes = await Recipe.find(filter)
@@ -36,21 +38,21 @@ export const getRecipes = async (req: Request, res: Response, next: NextFunction
   } catch (error) { next(error); }
 };
 
-// ─── GET Single Recipe ────────────────────────────────────────────────────────
-export const getRecipe = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getRecipe = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
     const recipe = await Recipe.findById(req.params.id)
       .populate('food', 'name image category price')
       .populate('ingredients.ingredient', 'name unit unitCost currentStock minimumStock');
     if (!recipe) throw createError('Recipe not found', 404);
+    assertTenantRecord(req, recipe.organizationId, 'Recipe');
     res.status(200).json({ status: 'success', data: { recipe } });
   } catch (error) { next(error); }
 };
 
-// ─── CREATE Recipe ────────────────────────────────────────────────────────────
-export const createRecipe = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const createRecipe = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { ingredients, sellingPrice, ...rest } = req.body;
+    const tenant = getTenantFilter(req, true);
 
     const foodCost = await calculateFoodCost(ingredients);
     const grossProfit = parseFloat((sellingPrice - foodCost).toFixed(2));
@@ -58,6 +60,8 @@ export const createRecipe = async (req: Request, res: Response, next: NextFuncti
 
     const recipe = await Recipe.create({
       ...rest,
+      organizationId: tenant.organizationId,
+      branchId: rest.branchId || tenant.branchId,
       ingredients,
       sellingPrice,
       foodCost,
@@ -76,21 +80,19 @@ export const createRecipe = async (req: Request, res: Response, next: NextFuncti
   } catch (error) { next(error); }
 };
 
-// ─── UPDATE Recipe ────────────────────────────────────────────────────────────
-export const updateRecipe = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const updateRecipe = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
     const recipe = await Recipe.findById(req.params.id);
     if (!recipe) throw createError('Recipe not found', 404);
+    assertTenantRecord(req, recipe.organizationId, 'Recipe');
 
-    const { ingredients, sellingPrice, versionNote, ...rest } = req.body;
+    const { ingredients, sellingPrice, versionNote, organizationId: _ignored, ...rest } = req.body;
 
-    // Recalculate costs
     const foodCost = await calculateFoodCost(ingredients ?? recipe.ingredients);
     const sp = sellingPrice ?? recipe.sellingPrice;
     const grossProfit = parseFloat((sp - foodCost).toFixed(2));
     const profitMargin = sp > 0 ? parseFloat(((grossProfit / sp) * 100).toFixed(2)) : 0;
 
-    // Save version history
     const newVersion = (recipe.versionHistory?.length ?? 0) + 1;
     recipe.versionHistory.push({
       version: newVersion,
@@ -107,20 +109,22 @@ export const updateRecipe = async (req: Request, res: Response, next: NextFuncti
   } catch (error) { next(error); }
 };
 
-// ─── DELETE Recipe (soft) ─────────────────────────────────────────────────────
-export const deleteRecipe = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const deleteRecipe = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const recipe = await Recipe.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
+    const recipe = await Recipe.findById(req.params.id);
     if (!recipe) throw createError('Recipe not found', 404);
+    assertTenantRecord(req, recipe.organizationId, 'Recipe');
+    recipe.isActive = false;
+    await recipe.save();
     res.status(200).json({ status: 'success', message: 'Recipe deactivated' });
   } catch (error) { next(error); }
 };
 
-// ─── RECALCULATE Recipe Cost ──────────────────────────────────────────────────
-export const recalculateRecipeCost = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const recalculateRecipeCost = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
     const recipe = await Recipe.findById(req.params.id);
     if (!recipe) throw createError('Recipe not found', 404);
+    assertTenantRecord(req, recipe.organizationId, 'Recipe');
 
     const foodCost = await calculateFoodCost(recipe.ingredients as any);
     const grossProfit = parseFloat((recipe.sellingPrice - foodCost).toFixed(2));
@@ -135,13 +139,9 @@ export const recalculateRecipeCost = async (req: Request, res: Response, next: N
   } catch (error) { next(error); }
 };
 
-// ─── GET Recipe Cost Summary ──────────────────────────────────────────────────
-export const getRecipeCostSummary = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getRecipeCostSummary = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId } = req.query;
-    const filter: Record<string, any> = { isActive: true };
-    if (branchId) filter.branchId = branchId;
-
+    const filter: Record<string, any> = { isActive: true, ...getTenantFilter(req, true) };
     const recipes = await Recipe.find(filter).lean();
     const avgMargin = recipes.length > 0 ? recipes.reduce((s, r) => s + r.profitMargin, 0) / recipes.length : 0;
     const highMargin = recipes.filter((r) => r.profitMargin >= 60).length;
@@ -160,4 +160,3 @@ export const getRecipeCostSummary = async (req: Request, res: Response, next: Ne
     });
   } catch (error) { next(error); }
 };
-

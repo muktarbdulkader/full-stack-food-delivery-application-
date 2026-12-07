@@ -1,18 +1,18 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { Employee } from '../models/Employee.model';
 import { Attendance } from '../models/Attendance.model';
 import { PayrollRun } from '../models/PayrollRun.model';
 import { createError } from '../middlewares/error.middleware';
+import {
+  TenantScopedRequest,
+  assertTenantRecord,
+  getTenantFilter,
+} from '../middlewares/tenant.middleware';
 
-// ══════════════════════════════════════════════════════════
-// EMPLOYEES
-// ══════════════════════════════════════════════════════════
-
-export const getEmployees = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getEmployees = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId, role, search } = req.query;
-    const filter: Record<string, any> = { isActive: true };
-    if (branchId) filter.branchId = branchId;
+    const { role, search } = req.query;
+    const filter: Record<string, any> = { isActive: true, ...getTenantFilter(req, true) };
     if (role) filter.role = role;
     if (search) filter.name = { $regex: search, $options: 'i' };
 
@@ -21,45 +21,55 @@ export const getEmployees = async (req: Request, res: Response, next: NextFuncti
   } catch (error) { next(error); }
 };
 
-export const createEmployee = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const createEmployee = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const count = await Employee.countDocuments();
+    const tenant = getTenantFilter(req, true);
+    const count = await Employee.countDocuments({ organizationId: tenant.organizationId });
     const employeeCode = `EMP-${(count + 1).toString().padStart(3, '0')}`;
-    const employee = await Employee.create({ ...req.body, employeeCode });
+    const employee = await Employee.create({
+      ...req.body,
+      organizationId: tenant.organizationId,
+      branchId: req.body.branchId || tenant.branchId,
+      employeeCode,
+    });
     res.status(201).json({ status: 'success', data: { employee } });
   } catch (error) { next(error); }
 };
 
-export const updateEmployee = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const updateEmployee = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const employee = await Employee.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
-    if (!employee) throw createError('Employee not found', 404);
+    const existing = await Employee.findById(req.params.id);
+    if (!existing) throw createError('Employee not found', 404);
+    assertTenantRecord(req, existing.organizationId, 'Employee');
+
+    const { organizationId: _ignored, ...payload } = req.body;
+    const employee = await Employee.findByIdAndUpdate(req.params.id, payload, { new: true, runValidators: true });
     res.status(200).json({ status: 'success', data: { employee } });
   } catch (error) { next(error); }
 };
 
-export const deleteEmployee = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const deleteEmployee = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const employee = await Employee.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
-    if (!employee) throw createError('Employee not found', 404);
+    const existing = await Employee.findById(req.params.id);
+    if (!existing) throw createError('Employee not found', 404);
+    assertTenantRecord(req, existing.organizationId, 'Employee');
+
+    existing.isActive = false;
+    await existing.save();
     res.status(200).json({ status: 'success', message: 'Employee deactivated' });
   } catch (error) { next(error); }
 };
 
-// ══════════════════════════════════════════════════════════
-// ATTENDANCE (Clock In / Clock Out)
-// ══════════════════════════════════════════════════════════
-
-export const clockIn = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const clockIn = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { employeeId, notes } = req.body;
     const employee = await Employee.findById(employeeId);
     if (!employee) throw createError('Employee not found', 404);
+    assertTenantRecord(req, employee.organizationId, 'Employee');
 
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    // Check if already clocked in today
     const existing = await Attendance.findOne({ employee: employeeId, date: today });
     if (existing) {
       throw createError('Employee already clocked in today', 400);
@@ -79,9 +89,13 @@ export const clockIn = async (req: Request, res: Response, next: NextFunction): 
   } catch (error) { next(error); }
 };
 
-export const clockOut = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const clockOut = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { employeeId } = req.body;
+    const employee = await Employee.findById(employeeId);
+    if (!employee) throw createError('Employee not found', 404);
+    assertTenantRecord(req, employee.organizationId, 'Employee');
+
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
@@ -100,11 +114,10 @@ export const clockOut = async (req: Request, res: Response, next: NextFunction):
   } catch (error) { next(error); }
 };
 
-export const getAttendanceRecords = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getAttendanceRecords = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId, date } = req.query;
-    const filter: Record<string, any> = {};
-    if (branchId) filter.branchId = branchId;
+    const { date } = req.query;
+    const filter: Record<string, any> = { ...getTenantFilter(req, true) };
     if (date) {
       const d = new Date(date as string);
       d.setHours(0, 0, 0, 0);
@@ -120,24 +133,20 @@ export const getAttendanceRecords = async (req: Request, res: Response, next: Ne
   } catch (error) { next(error); }
 };
 
-// ══════════════════════════════════════════════════════════
-// PAYROLL RUNS
-// ══════════════════════════════════════════════════════════
-
-export const generatePayroll = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const generatePayroll = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { month, branchId, organizationId } = req.body; // month format "YYYY-MM"
+    const { month } = req.body;
     if (!month) throw createError('Month is required (YYYY-MM)', 400);
 
-    const filter: Record<string, any> = { isActive: true };
-    if (branchId) filter.branchId = branchId;
+    const tenant = getTenantFilter(req, true);
+    const filter: Record<string, any> = { isActive: true, ...tenant };
 
     const employees = await Employee.find(filter).lean();
     if (employees.length === 0) throw createError('No active employees found to generate payroll', 400);
 
     const items = employees.map((emp) => {
       const baseSalary = emp.baseSalary || 0;
-      const deductions = Math.round(baseSalary * 0.05); // standard 5% pension deduction
+      const deductions = Math.round(baseSalary * 0.05);
       const netPay = baseSalary - deductions;
       return {
         employee: emp._id as any,
@@ -156,8 +165,8 @@ export const generatePayroll = async (req: Request, res: Response, next: NextFun
     const totalNet = items.reduce((s, i) => s + i.netPay, 0);
 
     const payroll = await PayrollRun.create({
-      organizationId,
-      branchId,
+      organizationId: tenant.organizationId,
+      branchId: tenant.branchId,
       month,
       items,
       totalGross,
@@ -170,21 +179,19 @@ export const generatePayroll = async (req: Request, res: Response, next: NextFun
   } catch (error) { next(error); }
 };
 
-export const getPayrollRuns = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getPayrollRuns = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId } = req.query;
-    const filter: Record<string, any> = {};
-    if (branchId) filter.branchId = branchId;
-
+    const filter: Record<string, any> = { ...getTenantFilter(req, true) };
     const payrolls = await PayrollRun.find(filter).sort({ month: -1 }).lean();
     res.status(200).json({ status: 'success', data: { payrolls } });
   } catch (error) { next(error); }
 };
 
-export const markPayrollPaid = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const markPayrollPaid = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
     const payroll = await PayrollRun.findById(req.params.id);
     if (!payroll) throw createError('Payroll run not found', 404);
+    assertTenantRecord(req, payroll.organizationId, 'Payroll');
 
     payroll.status = 'paid';
     payroll.items.forEach((item) => {
@@ -196,4 +203,3 @@ export const markPayrollPaid = async (req: Request, res: Response, next: NextFun
     res.status(200).json({ status: 'success', message: 'Payroll marked as paid in full', data: { payroll } });
   } catch (error) { next(error); }
 };
-

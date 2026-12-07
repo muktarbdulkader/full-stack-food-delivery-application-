@@ -3,9 +3,13 @@ import type { PayloadAction } from '@reduxjs/toolkit';
 
 export interface User {
   id: string;
+  _id?: string;
   name: string;
   email: string;
-  role: 'user' | 'admin';
+  role: string;
+  organizationId?: string;
+  branchId?: string;
+  permissions?: string[];
 }
 
 interface AuthState {

@@ -6,14 +6,15 @@ import {
   updateFood,
   deleteFood,
 } from '../controllers/food.controller';
-import { protect, adminOnly } from '../middlewares/auth.middleware';
+import { protect, adminOnly, optionalProtect } from '../middlewares/auth.middleware';
+import { enforceTenantIsolation } from '../middlewares/tenant.middleware';
 
 const router = Router();
 
-router.get('/', getAllFoods);
-router.get('/:id', getFoodById);
-router.post('/', protect, adminOnly, createFood);
-router.put('/:id', protect, adminOnly, updateFood);
-router.delete('/:id', protect, adminOnly, deleteFood);
+router.get('/', optionalProtect, getAllFoods);
+router.get('/:id', optionalProtect, getFoodById);
+router.post('/', protect, adminOnly, enforceTenantIsolation, createFood);
+router.put('/:id', protect, adminOnly, enforceTenantIsolation, updateFood);
+router.delete('/:id', protect, adminOnly, enforceTenantIsolation, deleteFood);
 
 export default router;

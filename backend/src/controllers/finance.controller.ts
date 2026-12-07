@@ -1,13 +1,20 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
 import { Account } from '../models/Account.model';
 import { JournalEntry } from '../models/JournalEntry.model';
 import { createError } from '../middlewares/error.middleware';
+import {
+  TenantScopedRequest,
+  assertTenantRecord,
+  getTenantFilter,
+} from '../middlewares/tenant.middleware';
 
-// ─── Initialize Default Chart of Accounts ──────────────────────────────────
-export const initChartOfAccounts = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const initChartOfAccounts = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { organizationId, branchId } = req.body;
+    const tenant = getTenantFilter(req, true);
+    const organizationId = tenant.organizationId;
+    const branchId = req.body.branchId || tenant.branchId;
+
     const defaultAccounts = [
       { code: '1010', name: 'Cash on Hand', category: 'asset' },
       { code: '1020', name: 'Bank Account (Telebirr/CBE)', category: 'asset' },
@@ -24,7 +31,7 @@ export const initChartOfAccounts = async (req: Request, res: Response, next: Nex
 
     const created = [];
     for (const acc of defaultAccounts) {
-      const exists = await Account.findOne({ code: acc.code, branchId: branchId || undefined });
+      const exists = await Account.findOne({ code: acc.code, organizationId, branchId: branchId || undefined });
       if (!exists) {
         const doc = await Account.create({
           ...acc,
@@ -40,16 +47,10 @@ export const initChartOfAccounts = async (req: Request, res: Response, next: Nex
   } catch (error) { next(error); }
 };
 
-// ─── Get Chart of Accounts ─────────────────────────────────────────────────
-export const getAccounts = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getAccounts = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId, category } = req.query;
-    const filter: Record<string, any> = { isActive: true };
-    const user = (req as any).user;
-    if (user?.role !== 'super_admin' && user?.organizationId) {
-      filter.organizationId = user.organizationId;
-    }
-    if (branchId) filter.branchId = branchId;
+    const { category } = req.query;
+    const filter: Record<string, any> = { isActive: true, ...getTenantFilter(req, true) };
     if (category) filter.category = category;
 
     const accounts = await Account.find(filter).sort({ code: 1 }).lean();
@@ -57,43 +58,46 @@ export const getAccounts = async (req: Request, res: Response, next: NextFunctio
   } catch (error) { next(error); }
 };
 
-// ─── Create Account ────────────────────────────────────────────────────────
-export const createAccount = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const createAccount = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const account = await Account.create(req.body);
+    const tenant = getTenantFilter(req, true);
+    const account = await Account.create({
+      ...req.body,
+      organizationId: tenant.organizationId,
+      branchId: req.body.branchId || tenant.branchId,
+    });
     res.status(201).json({ status: 'success', data: { account } });
   } catch (error) { next(error); }
 };
 
-// ─── Post Journal Entry (Double-Entry Balance Enforced) ─────────────────────
-export const createJournalEntry = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const createJournalEntry = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   const session = await mongoose.startSession();
   session.startTransaction();
   try {
-    const { lines, notes, referenceType, referenceId, branchId, organizationId } = req.body;
-    if (!lines || !Array.isArray(lines) || lines.length < 2) {
-      throw createError('Journal entry requires at least 2 balanced line items', 400);
+    const { lines, notes, referenceType, referenceId } = req.body;
+    const tenant = getTenantFilter(req, true);
+
+    if (!lines || lines.length < 2) {
+      throw createError('A journal entry requires at least 2 account lines', 400);
     }
 
     const totalDebit = lines.reduce((s: number, l: any) => s + (Number(l.debit) || 0), 0);
     const totalCredit = lines.reduce((s: number, l: any) => s + (Number(l.credit) || 0), 0);
 
-    // Double entry validation
     if (Math.abs(totalDebit - totalCredit) > 0.01) {
-      throw createError(`Unbalanced entry: Debits (ETB ${totalDebit}) must equal Credits (ETB ${totalCredit})`, 400);
+      throw createError(`Double-entry imbalance: Debit (${totalDebit}) must equal Credit (${totalCredit})`, 400);
     }
 
     const entryNumber = `JE-${Date.now().toString(36).toUpperCase()}`;
 
-    // Update account balances atomically
     for (const line of lines) {
       const acc = await Account.findById(line.account).session(session);
       if (!acc) throw createError(`Account not found: ${line.account}`, 404);
+      assertTenantRecord(req, acc.organizationId, 'Account');
 
       line.accountCode = acc.code;
       line.accountName = acc.name;
 
-      // Assets/Expenses increase with Debit; Liabilities/Equity/Revenue increase with Credit
       if (['asset', 'expense'].includes(acc.category)) {
         acc.balance += (Number(line.debit) || 0) - (Number(line.credit) || 0);
       } else {
@@ -106,15 +110,15 @@ export const createJournalEntry = async (req: Request, res: Response, next: Next
       [
         {
           entryNumber,
-          organizationId,
-          branchId,
+          organizationId: tenant.organizationId,
+          branchId: tenant.branchId,
           lines,
           totalDebit,
           totalCredit,
           notes,
           referenceType,
           referenceId,
-          createdBy: (req as any).user?._id,
+          createdBy: req.user?._id,
         },
       ],
       { session }
@@ -130,16 +134,10 @@ export const createJournalEntry = async (req: Request, res: Response, next: Next
   }
 };
 
-// ─── Get Journal Entries ───────────────────────────────────────────────────
-export const getJournalEntries = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getJournalEntries = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId, page = '1', limit = '30' } = req.query;
-    const filter: Record<string, any> = {};
-    const user = (req as any).user;
-    if (user?.role !== 'super_admin' && user?.organizationId) {
-      filter.organizationId = user.organizationId;
-    }
-    if (branchId) filter.branchId = branchId;
+    const { page = '1', limit = '30' } = req.query;
+    const filter: Record<string, any> = { ...getTenantFilter(req, true) };
 
     const skip = (parseInt(page as string) - 1) * parseInt(limit as string);
     const [entries, total] = await Promise.all([
@@ -155,16 +153,9 @@ export const getJournalEntries = async (req: Request, res: Response, next: NextF
   } catch (error) { next(error); }
 };
 
-// ─── Financial P&L (Profit & Loss Statement) ──────────────────────────────
-export const getProfitAndLoss = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getProfitAndLoss = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId } = req.query;
-    const filter: Record<string, any> = { isActive: true };
-    const user = (req as any).user;
-    if (user?.role !== 'super_admin' && user?.organizationId) {
-      filter.organizationId = user.organizationId;
-    }
-    if (branchId) filter.branchId = branchId;
+    const filter: Record<string, any> = { isActive: true, ...getTenantFilter(req, true) };
 
     const [revenueAccounts, expenseAccounts] = await Promise.all([
       Account.find({ ...filter, category: 'revenue' }).lean(),
@@ -189,4 +180,3 @@ export const getProfitAndLoss = async (req: Request, res: Response, next: NextFu
     });
   } catch (error) { next(error); }
 };
-

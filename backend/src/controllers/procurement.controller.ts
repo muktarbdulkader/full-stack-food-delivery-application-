@@ -1,10 +1,15 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import mongoose from 'mongoose';
 import { Supplier } from '../models/Supplier.model';
 import { PurchaseOrder } from '../models/PurchaseOrder.model';
 import { Ingredient } from '../models/Ingredient.model';
 import { StockMovement } from '../models/StockMovement.model';
 import { createError } from '../middlewares/error.middleware';
+import {
+  TenantScopedRequest,
+  assertTenantRecord,
+  getTenantFilter,
+} from '../middlewares/tenant.middleware';
 
 const generatePONumber = (): string => {
   const ts = Date.now().toString(36).toUpperCase();
@@ -12,15 +17,10 @@ const generatePONumber = (): string => {
   return `PO-${ts}-${rand}`;
 };
 
-// ══════════════════════════════════════════════════════════
-// SUPPLIERS
-// ══════════════════════════════════════════════════════════
-
-export const getSuppliers = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getSuppliers = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId, category, search } = req.query;
-    const filter: Record<string, any> = { isActive: true };
-    if (branchId) filter.branchId = branchId;
+    const { category, search } = req.query;
+    const filter: Record<string, any> = { isActive: true, ...getTenantFilter(req, true) };
     if (category) filter.category = category;
     if (search) filter.name = { $regex: search, $options: 'i' };
 
@@ -29,46 +29,54 @@ export const getSuppliers = async (req: Request, res: Response, next: NextFuncti
   } catch (error) { next(error); }
 };
 
-export const getSupplier = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getSupplier = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
     const supplier = await Supplier.findById(req.params.id);
     if (!supplier) throw createError('Supplier not found', 404);
+    assertTenantRecord(req, supplier.organizationId, 'Supplier');
     res.status(200).json({ status: 'success', data: { supplier } });
   } catch (error) { next(error); }
 };
 
-export const createSupplier = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const createSupplier = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const supplier = await Supplier.create(req.body);
+    const tenant = getTenantFilter(req, true);
+    const supplier = await Supplier.create({
+      ...req.body,
+      organizationId: tenant.organizationId,
+      branchId: req.body.branchId || tenant.branchId,
+    });
     res.status(201).json({ status: 'success', data: { supplier } });
   } catch (error) { next(error); }
 };
 
-export const updateSupplier = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const updateSupplier = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const supplier = await Supplier.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
-    if (!supplier) throw createError('Supplier not found', 404);
+    const existing = await Supplier.findById(req.params.id);
+    if (!existing) throw createError('Supplier not found', 404);
+    assertTenantRecord(req, existing.organizationId, 'Supplier');
+
+    const { organizationId: _ignored, ...payload } = req.body;
+    const supplier = await Supplier.findByIdAndUpdate(req.params.id, payload, { new: true, runValidators: true });
     res.status(200).json({ status: 'success', data: { supplier } });
   } catch (error) { next(error); }
 };
 
-export const deleteSupplier = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const deleteSupplier = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const supplier = await Supplier.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
+    const supplier = await Supplier.findById(req.params.id);
     if (!supplier) throw createError('Supplier not found', 404);
+    assertTenantRecord(req, supplier.organizationId, 'Supplier');
+    supplier.isActive = false;
+    await supplier.save();
     res.status(200).json({ status: 'success', message: 'Supplier deactivated' });
   } catch (error) { next(error); }
 };
 
-// ══════════════════════════════════════════════════════════
-// PURCHASE ORDERS
-// ══════════════════════════════════════════════════════════
-
-export const getPurchaseOrders = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getPurchaseOrders = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId, status, supplierId, page = '1', limit = '20' } = req.query;
-    const filter: Record<string, any> = {};
-    if (branchId) filter.branchId = branchId;
+    const { status, supplierId, page = '1', limit = '20' } = req.query;
+    const filter: Record<string, any> = { ...getTenantFilter(req, true) };
     if (status) filter.status = status;
     if (supplierId) filter.supplier = supplierId;
 
@@ -88,21 +96,22 @@ export const getPurchaseOrders = async (req: Request, res: Response, next: NextF
   } catch (error) { next(error); }
 };
 
-export const getPurchaseOrder = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getPurchaseOrder = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
     const po = await PurchaseOrder.findById(req.params.id)
       .populate('supplier', 'name phone email address')
       .populate('items.ingredient', 'name unit unitCost currentStock');
     if (!po) throw createError('Purchase order not found', 404);
+    assertTenantRecord(req, po.organizationId, 'PurchaseOrder');
     res.status(200).json({ status: 'success', data: { order: po } });
   } catch (error) { next(error); }
 };
 
-export const createPurchaseOrder = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const createPurchaseOrder = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { items, ...rest } = req.body;
+    const tenant = getTenantFilter(req, true);
 
-    // Calculate totals server-side
     const resolvedItems = items.map((item: any) => ({
       ...item,
       totalCost: item.orderedQty * item.unitCost,
@@ -113,22 +122,25 @@ export const createPurchaseOrder = async (req: Request, res: Response, next: Nex
 
     const po = await PurchaseOrder.create({
       ...rest,
+      organizationId: tenant.organizationId,
+      branchId: rest.branchId || tenant.branchId,
       poNumber: generatePONumber(),
       items: resolvedItems,
       subtotal,
       totalAmount,
-      createdBy: (req as any).user?._id,
+      createdBy: req.user?._id,
     });
 
     res.status(201).json({ status: 'success', data: { order: po } });
   } catch (error) { next(error); }
 };
 
-export const updatePurchaseOrderStatus = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const updatePurchaseOrderStatus = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { status } = req.body;
     const po = await PurchaseOrder.findById(req.params.id);
     if (!po) throw createError('Purchase order not found', 404);
+    assertTenantRecord(req, po.organizationId, 'PurchaseOrder');
 
     const validTransitions: Record<string, string[]> = {
       draft: ['submitted', 'cancelled'],
@@ -143,23 +155,23 @@ export const updatePurchaseOrderStatus = async (req: Request, res: Response, nex
     }
 
     po.status = status;
-    if (status === 'approved') po.approvedBy = (req as any).user?._id;
+    if (status === 'approved') po.approvedBy = req.user?._id;
     await po.save();
 
     res.status(200).json({ status: 'success', data: { order: po } });
   } catch (error) { next(error); }
 };
 
-// ─── Receive Goods (GRN) ──────────────────────────────────────────────────────
-export const receiveGoods = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const receiveGoods = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   const dbSession = await mongoose.startSession();
   dbSession.startTransaction();
   try {
     const { receivedItems, deliveryNote } = req.body;
-    // receivedItems: [{ ingredientId, receivedQty, unitCost }]
 
     const po = await PurchaseOrder.findById(req.params.id).session(dbSession);
     if (!po) throw createError('Purchase order not found', 404);
+    assertTenantRecord(req, po.organizationId, 'PurchaseOrder');
+
     if (!['ordered', 'partially_received'].includes(po.status)) {
       throw createError(`Cannot receive goods for a PO with status: ${po.status}`, 400);
     }
@@ -170,7 +182,6 @@ export const receiveGoods = async (req: Request, res: Response, next: NextFuncti
 
       poItem.receivedQty = (poItem.receivedQty ?? 0) + received.receivedQty;
 
-      // Update ingredient stock atomically
       const ingredient = await Ingredient.findById(received.ingredientId).session(dbSession);
       if (!ingredient) continue;
 
@@ -192,17 +203,16 @@ export const receiveGoods = async (req: Request, res: Response, next: NextFuncti
         purchaseOrderId: po._id,
         referenceType: 'PurchaseOrder',
         referenceId: po._id,
-        performedBy: (req as any).user?._id,
+        performedBy: req.user?._id,
         note: `GRN from PO ${po.poNumber}`,
       }], { session: dbSession });
     }
 
-    // Determine new PO status
     const allReceived = po.items.every((i) => (i.receivedQty ?? 0) >= i.orderedQty);
     po.status = allReceived ? 'received' : 'partially_received';
     po.actualDelivery = new Date();
     po.deliveryNote = deliveryNote;
-    po.receivedBy = (req as any).user?._id;
+    po.receivedBy = req.user?._id;
     await po.save({ session: dbSession });
 
     await dbSession.commitTransaction();
@@ -215,12 +225,9 @@ export const receiveGoods = async (req: Request, res: Response, next: NextFuncti
   }
 };
 
-// ─── Procurement Stats ────────────────────────────────────────────────────────
-export const getProcurementStats = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const getProcurementStats = async (req: TenantScopedRequest, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const { branchId } = req.query;
-    const filter: Record<string, any> = {};
-    if (branchId) filter.branchId = branchId;
+    const filter: Record<string, any> = { ...getTenantFilter(req, true) };
 
     const [totalPOs, pendingPOs, totalSpend, supplierCount] = await Promise.all([
       PurchaseOrder.countDocuments(filter),
@@ -245,4 +252,3 @@ export const getProcurementStats = async (req: Request, res: Response, next: Nex
     });
   } catch (error) { next(error); }
 };
-
